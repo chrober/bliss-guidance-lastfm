@@ -945,6 +945,7 @@ fn main() {
     let mut stdout = io::BufWriter::new(io::stdout().lock());
     let mut provider = Provider::default();
     let mut v3_session = V3Session::default();
+    let mut negotiated_v3 = None;
     for line in stdin.lock().lines() {
         let line = match line {
             Ok(line) if !line.trim().is_empty() => line,
@@ -958,7 +959,12 @@ fn main() {
             .ok()
             .and_then(|value| value.get("spi_version").and_then(serde_json::Value::as_u64))
             == Some(u64::from(V3_SPI_VERSION));
-        let response = if is_v3 {
+        let response = if negotiated_v3.is_some_and(|version| version != is_v3) {
+            v3_error(
+                "UNSUPPORTED_SPI_VERSION",
+                "protocol version cannot change during a session",
+            )
+        } else if is_v3 {
             match bliss_playlist_guidance_spi::decode_v3_request(&line) {
                 Ok(request) => handle_v3(&mut v3_session, request),
                 Err(error) => v3_error("INVALID_REQUEST", error.to_string()),
@@ -975,6 +981,9 @@ fn main() {
             })
             .unwrap()
         };
+        if response["type"] == "manifest" {
+            negotiated_v3 = Some(is_v3);
+        }
         if writeln!(stdout, "{}", encode(&response).unwrap()).is_err() {
             break;
         }

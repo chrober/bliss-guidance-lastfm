@@ -34,6 +34,8 @@ fn jsonl_v3_artifact_session_scores_a_host_admitted_track() {
         "protocol":"bliss-guidance-jsonl-v3", "supported_scopes":["edge","global"],
         "supported_host_policies":["bounded_influence"], "preparation_capabilities":[]}));
     assert_eq!(manifest["type"], "manifest", "{manifest}");
+    let downgrade = exchange(serde_json::json!({"type":"describe", "spi_version":2}));
+    assert_eq!(downgrade["code"], "UNSUPPORTED_SPI_VERSION", "{downgrade}");
     let prepared = exchange(
         serde_json::json!({"type":"prepare", "spi_version":3,"job_id":"test",
         "options":{"acquisition_mode":"artifact"}, "artifacts":[{"kind":"resolved-lastfm-evidence-v1",
