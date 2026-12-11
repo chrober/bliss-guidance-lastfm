@@ -122,14 +122,29 @@ fn sync_failure_identifies_artist_and_safe_parse_context() {
     use std::net::TcpListener;
     use std::thread;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    thread::sleep(std::time::Duration::from_millis(10))
+                }
+                Err(_) => return false,
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
         let mut buffer = [0_u8; 8192];
         let _ = stream.read(&mut buffer).unwrap();
         stream
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
             .unwrap();
+        true
     });
     let store = temp_path("failure-context", "sqlite");
     let roots = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -146,7 +161,11 @@ fn sync_failure_identifies_artist_and_safe_parse_context() {
         .env("BLISS_GUIDANCE_LASTFM_API_KEY", "secret-test-key")
         .output()
         .unwrap();
-    server.join().unwrap();
+    assert!(
+        server.join().unwrap(),
+        "mock Last.fm server did not receive a request; output: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
     assert!(!output.status.success());
     let output = String::from_utf8(output.stdout).unwrap();
     assert!(
