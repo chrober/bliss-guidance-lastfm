@@ -59,6 +59,10 @@ fn jsonl_v3_artifact_session_scores_a_host_admitted_track() {
     assert_eq!(scores["signals"].as_array().unwrap().len(), 1);
     assert_eq!(scores["signals"][0]["candidate_id"], "candidate");
     assert_eq!(scores["signals"][0]["channel"], "lastfm_track");
+    assert_eq!(
+        scores["signals"][0]["explanations"][0]["message_key"],
+        "lastfm.similar_track"
+    );
     let closed = exchange(serde_json::json!({"type":"close","spi_version":3}));
     assert_eq!(closed["type"], "closed");
     drop(input);
@@ -130,6 +134,10 @@ fn jsonl_v3_direct_mode_prepares_and_scores_without_leaking_the_key() {
     );
     assert_eq!(scores["type"], "scores", "{scores}");
     assert_eq!(scores["signals"][0]["channel"], "lastfm_artist", "{scores}");
+    assert_eq!(
+        scores["signals"][0]["explanations"][0]["message_key"],
+        "lastfm.similar_artist"
+    );
     assert_eq!(
         exchange(serde_json::json!({"type":"close","spi_version":3}))["type"],
         "closed"
