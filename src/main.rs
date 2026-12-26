@@ -71,6 +71,7 @@ struct Provider {
     // This bridge is derived from the host-provided SPI anchors at prepare
     // time, preferably via MusicBrainz artist IDs.
     artist_sources_by_track: HashMap<String, Vec<String>>,
+    seed_artists_by_anchor: HashMap<String, String>,
     direct: Option<direct::DirectPrepared>,
     snapshot_id: Option<String>,
     prepared: bool,
@@ -131,6 +132,7 @@ impl Provider {
                     "lastfm_track_influence": {"type": "integer", "minimum": 0, "maximum": 100},
                     "lastfm_artist_mode": {"enum": ["target_share", "bounded_influence"]},
                     "lastfm_artist_level": {"type": "integer", "minimum": 0, "maximum": 100}
+                    ,"include_seed_artist": {"type": "boolean"}
                     ,"diagnostic_level": {"enum": ["warning", "info", "debug"]}
                 },
                 "additionalProperties": false
@@ -407,6 +409,41 @@ impl Provider {
                 );
             }
         }
+        // Some hosts explicitly request their established source-artist
+        // continuity behavior. This is identity evidence, not an external
+        // Last.fm relationship, and is restricted to the active anchors.
+        for candidate in candidates {
+            let Some(name) = candidate.artist.as_deref().map(normalize_artist_name) else {
+                continue;
+            };
+            if name.is_empty()
+                || !source_ids
+                    .iter()
+                    .any(|id| self.seed_artists_by_anchor.get(id) == Some(&name))
+            {
+                continue;
+            }
+            if let Some(signal) = signals.iter_mut().find(|signal| {
+                signal.candidate_id == candidate.candidate_id && signal.channel == "lastfm_artist"
+            }) {
+                if signal.score <= 0.0 {
+                    signal.score = 1.0;
+                    signal.confidence = 1.0;
+                    signal.rationale = Some("source artist identity".to_owned());
+                }
+            } else {
+                signals.push(GuidanceSignal {
+                    candidate_id: candidate.candidate_id.clone(),
+                    channel: "lastfm_artist".to_owned(),
+                    scope: context.scope.clone(),
+                    score: 1.0,
+                    confidence: 1.0,
+                    rationale: Some("source artist identity".to_owned()),
+                    observed_at: None,
+                    observation: None,
+                });
+            }
+        }
         let matched = signals.len();
         let track_supported = signals
             .iter()
@@ -643,6 +680,20 @@ fn handle(provider: &mut Provider, request: GuidanceRequest) -> GuidanceResponse
                 };
             }
             provider.diagnostic_level = diagnostic_level(&options).to_owned();
+            provider.seed_artists_by_anchor.clear();
+            if options
+                .get("include_seed_artist")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+            {
+                provider.seed_artists_by_anchor = anchors
+                    .iter()
+                    .filter_map(|anchor| {
+                        let name = normalize_artist_name(anchor.track.artist.as_deref()?);
+                        (!name.is_empty()).then(|| (anchor.anchor_id.clone(), name))
+                    })
+                    .collect();
+            }
             let result = if options
                 .get("acquisition_mode")
                 .and_then(serde_json::Value::as_str)
@@ -858,6 +909,12 @@ fn handle_v3(session: &mut V3Session, request: V3GuidanceRequest) -> serde_json:
             if let Some(signals) = value.get_mut("signals").and_then(|v| v.as_array_mut()) {
                 for signal in signals {
                     let key = match signal.get("channel").and_then(|v| v.as_str()) {
+                        Some("lastfm_artist")
+                            if signal.get("rationale").and_then(|v| v.as_str())
+                                == Some("source artist identity") =>
+                        {
+                            "lastfm.seed_artist"
+                        }
                         Some("lastfm_artist") => "lastfm.similar_artist",
                         Some("lastfm_track") => "lastfm.similar_track",
                         _ => continue,
