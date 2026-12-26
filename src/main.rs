@@ -1304,10 +1304,12 @@ mod tests {
     fn optional_anchor_artist_continuity_matches_only_the_active_seed_context() {
         let path = fixture_path();
         fs::write(&path, br#"{"schema_version":1,"edges":[]}"#).unwrap();
-        let anchors: Vec<bliss_playlist_guidance_spi::Anchor> = serde_json::from_value(serde_json::json!([
-            {"anchor_id":"seed-1", "track":{"candidate_id":"source-1", "artist":"  Seed Artist  "}},
-            {"anchor_id":"seed-2", "track":{"candidate_id":"source-2", "artist":"Other Artist"}}
-        ])).unwrap();
+        let anchors: Vec<bliss_playlist_guidance_spi::Anchor> =
+            serde_json::from_value(serde_json::json!([
+                {"anchor_id":"seed-1", "candidate_id":"source-1", "artist":"  Seed Artist  "},
+                {"anchor_id":"seed-2", "candidate_id":"source-2", "artist":"Other Artist"}
+            ]))
+            .unwrap();
         let candidates: Vec<Candidate> = serde_json::from_value(serde_json::json!([
             {"candidate_id":"same", "artist":"seed artist"},
             {"candidate_id":"other", "artist":"Other Artist"},
