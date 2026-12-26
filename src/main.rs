@@ -1312,20 +1312,33 @@ mod tests {
             {"candidate_id":"same", "artist":"seed artist"},
             {"candidate_id":"other", "artist":"Other Artist"},
             {"candidate_id":"unknown"}
-        ])).unwrap();
+        ]))
+        .unwrap();
         let context = bliss_playlist_guidance_spi::ScoreContext {
-            scope: GuidanceScope::Global, left_anchor_id: None, right_anchor_id: None,
+            scope: GuidanceScope::Global,
+            left_anchor_id: None,
+            right_anchor_id: None,
             context_track_ids: vec!["seed-1".to_owned()],
         };
         for enabled in [false, true] {
             let mut provider = Provider::default();
-            let prepared = handle(&mut provider, GuidanceRequest::Prepare {
-                spi_version: SPI_VERSION, job_id:"job".into(),
-                options:serde_json::json!({"acquisition_mode":"artifact", "include_seed_artist":enabled}),
-                artifacts:vec![artifact_descriptor(&path)], resources:vec![], anchors:anchors.clone(),
-            });
+            let prepared = handle(
+                &mut provider,
+                GuidanceRequest::Prepare {
+                    spi_version: SPI_VERSION,
+                    job_id: "job".into(),
+                    options: serde_json::json!({"acquisition_mode":"artifact", "include_seed_artist":enabled}),
+                    artifacts: vec![artifact_descriptor(&path)],
+                    resources: vec![],
+                    anchors: anchors.clone(),
+                },
+            );
             assert!(matches!(prepared, GuidanceResponse::Prepared { .. }));
-            let GuidanceResponse::Scores { signals, .. } = provider.score("r", &context, &candidates) else { panic!("expected scores") };
+            let GuidanceResponse::Scores { signals, .. } =
+                provider.score("r", &context, &candidates)
+            else {
+                panic!("expected scores")
+            };
             assert_eq!(signals.len(), usize::from(enabled));
             if enabled {
                 assert_eq!(signals[0].candidate_id, "same");
