@@ -1301,6 +1301,42 @@ mod tests {
     }
 
     #[test]
+    fn optional_anchor_artist_continuity_matches_only_the_active_seed_context() {
+        let path = fixture_path();
+        fs::write(&path, br#"{"schema_version":1,"edges":[]}"#).unwrap();
+        let anchors: Vec<bliss_playlist_guidance_spi::Anchor> = serde_json::from_value(serde_json::json!([
+            {"anchor_id":"seed-1", "track":{"candidate_id":"source-1", "artist":"  Seed Artist  "}},
+            {"anchor_id":"seed-2", "track":{"candidate_id":"source-2", "artist":"Other Artist"}}
+        ])).unwrap();
+        let candidates: Vec<Candidate> = serde_json::from_value(serde_json::json!([
+            {"candidate_id":"same", "artist":"seed artist"},
+            {"candidate_id":"other", "artist":"Other Artist"},
+            {"candidate_id":"unknown"}
+        ])).unwrap();
+        let context = bliss_playlist_guidance_spi::ScoreContext {
+            scope: GuidanceScope::Global, left_anchor_id: None, right_anchor_id: None,
+            context_track_ids: vec!["seed-1".to_owned()],
+        };
+        for enabled in [false, true] {
+            let mut provider = Provider::default();
+            let prepared = handle(&mut provider, GuidanceRequest::Prepare {
+                spi_version: SPI_VERSION, job_id:"job".into(),
+                options:serde_json::json!({"acquisition_mode":"artifact", "include_seed_artist":enabled}),
+                artifacts:vec![artifact_descriptor(&path)], resources:vec![], anchors:anchors.clone(),
+            });
+            assert!(matches!(prepared, GuidanceResponse::Prepared { .. }));
+            let GuidanceResponse::Scores { signals, .. } = provider.score("r", &context, &candidates) else { panic!("expected scores") };
+            assert_eq!(signals.len(), usize::from(enabled));
+            if enabled {
+                assert_eq!(signals[0].candidate_id, "same");
+                assert_eq!(signals[0].channel, "lastfm_artist");
+                assert_eq!(signals[0].score, 1.0);
+            }
+        }
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
     fn score_uses_either_available_anchor_and_ignores_unresolved_edges() {
         let path = fixture_path();
         let artifact = serde_json::json!({
