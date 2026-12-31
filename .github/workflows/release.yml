@@ -63,7 +63,7 @@ jobs:
             binary: bliss-guidance-lastfm
             cross: true
           - asset: bliss-guidance-lastfm-mac
-            runner: macos-latest
+            runner: macos-15-intel
             target: x86_64-apple-darwin
             binary: bliss-guidance-lastfm
             cross: false
