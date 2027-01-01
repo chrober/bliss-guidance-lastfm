@@ -20,7 +20,7 @@ const PROGRAM: &str = env!("CARGO_PKG_NAME");
 fn version_metadata_json() -> String {
     let graph_schema = bliss_guidance_lastfm::store::SCHEMA_VERSION;
     format!(
-        "{{\"schema_version\":1,\"program\":\"{PROGRAM}\",\"version\":\"{PROVIDER_VERSION}\",\"provider_id\":\"{PROVIDER_ID}\",\"spi_version\":{V3_SPI_VERSION},\"acquisition_modes\":[\"artifact\",\"direct\"],\"offline_graph_schema_version\":{graph_schema},\"artist_refresh_targets\":true,\"artist_graph_cleanup\":true,\"graph_commands\":[\"status\",\"sync\",\"compact\",\"delete\"],\"channel_policies\":{{\"lastfm_track\":[\"bounded_influence\"],\"lastfm_artist\":[\"bounded_influence\",\"target_share\"]}}}}"
+        "{{\"schema_version\":1,\"program\":\"{PROGRAM}\",\"version\":\"{PROVIDER_VERSION}\",\"provider_id\":\"{PROVIDER_ID}\",\"spi_version\":{V3_SPI_VERSION},\"acquisition_modes\":[\"artifact\",\"direct\"],\"offline_graph_schema_version\":{graph_schema},\"lastmix_artist_persistence\":true,\"artist_refresh_targets\":true,\"artist_graph_cleanup\":true,\"graph_commands\":[\"status\",\"sync\",\"compact\",\"delete\"],\"channel_policies\":{{\"lastfm_track\":[\"bounded_influence\"],\"lastfm_artist\":[\"bounded_influence\",\"target_share\"]}}}}"
     )
 }
 
@@ -32,6 +32,8 @@ fn usage() -> &'static str {
 struct SemanticArtifact {
     schema_version: u8,
     edges: Vec<SemanticEdge>,
+    #[serde(default)]
+    artist_observations: Vec<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -77,6 +79,7 @@ struct Provider {
     prepared: bool,
     diagnostic_level: String,
     pending_persistence: Option<serde_json::Value>,
+    lastmix_observations: Vec<serde_json::Value>,
 }
 
 #[derive(Clone)]
@@ -118,7 +121,9 @@ impl Provider {
                 "type": "object",
                 "properties": {
                     "acquisition_mode": {"enum": ["artifact", "direct"]},
+                    "lastmix_graph_persistence": {"type": "boolean"},
                     "store_path": {"type": "string"},
+                    "library_db_path": {"type": "string"},
                     "legacy_cache_path": {"type": "string"},
                     "retrieval_policy": {"enum": ["online_with_cache", "offline_preferred", "offline_only"]},
                     "artist_result_limit": {"type": "integer", "minimum": 0},
@@ -162,6 +167,7 @@ impl Provider {
         if artifact.schema_version != 1 {
             return Err("unsupported semantic artifact schema".to_owned());
         }
+        self.lastmix_observations = artifact.artist_observations;
 
         self.edges.clear();
         self.artist_sources_by_track.clear();
@@ -528,6 +534,14 @@ fn run_background_persistence() -> Result<(), String> {
         // refresh would silently lose a different job's missing artist lookups.
         lock.lock_exclusive().map_err(|error| error.to_string())?;
         let reports = direct::persist_pending_writes(&options, payload["writes"].clone())?;
+        if payload["options"]["lastmix_graph_persistence"].as_bool() == Some(true) {
+            if let Some(library) = options.library_db_path.as_deref() {
+                bliss_guidance_lastfm::library_membership::refresh_coalesced(
+                    std::path::Path::new(library),
+                    std::path::Path::new(&options.store_path),
+                )?;
+            }
+        }
         for (index, report) in reports.iter().enumerate() {
             report_persistence_event(&options.store_path, "info", index, report)?;
         }
@@ -680,6 +694,8 @@ fn handle(provider: &mut Provider, request: GuidanceRequest) -> GuidanceResponse
                 };
             }
             provider.diagnostic_level = diagnostic_level(&options).to_owned();
+            provider.pending_persistence = None;
+            provider.lastmix_observations.clear();
             provider.seed_artists_by_anchor.clear();
             if options
                 .get("include_seed_artist")
@@ -703,6 +719,37 @@ fn handle(provider: &mut Provider, request: GuidanceRequest) -> GuidanceResponse
             } else {
                 provider.prepare_with_anchors(&artifacts, &resources, &anchors)
             };
+            if result.is_ok()
+                && options
+                    .get("acquisition_mode")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("artifact")
+                && options
+                    .get("lastmix_graph_persistence")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+            {
+                let mut persistence_options = options.clone();
+                if let Some(object) = persistence_options.as_object_mut() {
+                    object.insert("acquisition_mode".into(), serde_json::json!("direct"));
+                    object.insert("request_deadline_ms".into(), serde_json::json!(100));
+                    object.insert("max_concurrent_requests".into(), serde_json::json!(1));
+                }
+                if let Ok(parsed) =
+                    direct::DirectOptions::from_prepare_options(&persistence_options)
+                {
+                    if let Ok(writes) = direct::lastmix_pending_writes(
+                        &provider.lastmix_observations,
+                        parsed.artist_result_limit.value(),
+                    ) {
+                        if writes.as_array().is_some_and(|items| !items.is_empty()) {
+                            provider.pending_persistence = Some(
+                                serde_json::json!({"options":persistence_options,"writes":writes}),
+                            );
+                        }
+                    }
+                }
+            }
             match result {
                 Ok((snapshot_id, diagnostics)) => GuidanceResponse::Prepared {
                     provider_id: PROVIDER_ID.to_owned(),
@@ -1168,7 +1215,8 @@ mod tests {
         assert!(metadata.contains("\"provider_id\":\"lastfm-guidance\""));
         assert!(metadata.contains("\"spi_version\":3"));
         assert!(metadata.contains("\"acquisition_modes\":[\"artifact\",\"direct\"]"));
-        assert!(metadata.contains("\"offline_graph_schema_version\":2"));
+        assert!(metadata.contains("\"offline_graph_schema_version\":3"));
+        assert!(metadata.contains("\"lastmix_artist_persistence\":true"));
         assert!(
             metadata.contains("\"graph_commands\":[\"status\",\"sync\",\"compact\",\"delete\"]")
         );
@@ -1318,6 +1366,47 @@ mod tests {
         assert_eq!(properties["budget_bytes"]["minimum"], 1);
         assert!(properties["budget_bytes"].get("maximum").is_none());
         assert!(!properties.contains_key("api_key"));
+    }
+
+    #[test]
+    fn lastmix_prepare_schedules_unfiltered_artist_observations_without_graph_io() {
+        let artifact_path = fixture_path();
+        fs::write(
+            &artifact_path,
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": 1,
+                "edges": [],
+                "artist_observations": [{"artist":"Seed", "artist_mbid":"seed-id", "similar":[
+                    {"name":"Related", "mbid":"related-id", "score":0.8}
+                ]}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let graph_path = fixture_path().with_extension("sqlite");
+        let mut provider = Provider::default();
+        let response = handle(
+            &mut provider,
+            GuidanceRequest::Prepare {
+                spi_version: SPI_VERSION,
+                job_id: "lastmix-persistence".to_owned(),
+                options: serde_json::json!({"acquisition_mode":"artifact", "lastmix_graph_persistence":true,
+                "store_path":graph_path, "storage_scope":"all_returned_artists", "budget_bytes":100000000}),
+                artifacts: vec![artifact_descriptor(&artifact_path)],
+                resources: vec![],
+                anchors: vec![],
+            },
+        );
+        assert!(matches!(response, GuidanceResponse::Prepared { .. }));
+        assert!(
+            provider.pending_persistence.is_some(),
+            "artist observations must be scheduled for detached persistence"
+        );
+        assert!(
+            !graph_path.exists(),
+            "preparation must not perform graph writes"
+        );
+        let _ = fs::remove_file(artifact_path);
     }
 
     #[test]

@@ -36,7 +36,7 @@ fn creates_versioned_schema_with_wal_and_busy_timeout() {
     let path = database_path("schema");
     let store = GraphStore::open(&path).unwrap();
 
-    assert_eq!(store.schema_version().unwrap(), 2);
+    assert_eq!(store.schema_version().unwrap(), 3);
     assert_eq!(store.journal_mode().unwrap(), "wal");
     assert!(store.busy_timeout_millis().unwrap() >= 5_000);
     for table in [
@@ -45,6 +45,8 @@ fn creates_versioned_schema_with_wal_and_busy_timeout() {
         "artist_aliases",
         "artist_queries",
         "artist_similarity_edges",
+        "lastmix_artist_observations",
+        "lastmix_artist_edges",
         "library_snapshots",
         "library_artist_membership",
     ] {
@@ -55,6 +57,39 @@ fn creates_versioned_schema_with_wal_and_busy_timeout() {
     }
 
     drop(store);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn migrates_v2_graph_without_changing_direct_observation_or_freshness() {
+    let path = database_path("migrate-v2");
+    let mut store = GraphStore::open(&path).unwrap();
+    let source = store.upsert_artist(Some("source-id"), "Source", 1).unwrap();
+    let target = store.upsert_artist(Some("target-id"), "Target", 1).unwrap();
+    store
+        .replace_artist_observation(
+            source,
+            &observation("api-hash", ObservationStatus::Positive),
+            &[ArtistEdgeWrite {
+                target_artist_id: target,
+                rank: 1,
+                match_score: Some(0.9),
+            }],
+        )
+        .unwrap();
+    let before = store.artist_observation(source).unwrap().unwrap();
+    drop(store);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("DROP TABLE lastmix_artist_edges; DROP TABLE lastmix_artist_observations; UPDATE metadata SET schema_version=2;").unwrap();
+    drop(db);
+    let migrated = GraphStore::open(&path).unwrap();
+    assert_eq!(migrated.schema_version().unwrap(), 3);
+    assert_eq!(
+        migrated.artist_observation(source).unwrap().unwrap(),
+        before
+    );
+    assert!(migrated.has_table("lastmix_artist_observations").unwrap());
+    drop(migrated);
     let _ = std::fs::remove_file(path);
 }
 
@@ -286,7 +321,7 @@ fn migrates_v1_observations_and_backfills_retained_lastfm_bytes() {
     drop(connection);
 
     let store = GraphStore::open(&path).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 2);
+    assert_eq!(store.schema_version().unwrap(), 3);
     assert!(!store.has_table("tracks").unwrap());
     assert!(!store.has_table("track_queries").unwrap());
     assert!(!store.has_table("track_similarity_edges").unwrap());
@@ -313,6 +348,20 @@ fn rejects_a_database_with_a_newer_schema_version() {
     let error = GraphStore::open(&path).unwrap_err();
     assert!(error.contains("unsupported Last.fm graph schema version 99"));
 
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn future_graph_schema_is_rejected_without_creating_new_tables() {
+    let path = database_path("future-untouched");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("CREATE TABLE metadata(metadata_id INTEGER PRIMARY KEY, schema_version INTEGER NOT NULL, created_at INTEGER NOT NULL, migrated_from_json_at INTEGER); INSERT INTO metadata VALUES(1,99,1,NULL);").unwrap();
+    drop(db);
+    assert!(GraphStore::open(&path).is_err());
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let count:i64 = db.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='lastmix_artist_observations'",[],|r|r.get(0)).unwrap();
+    assert_eq!(count, 0);
+    drop(db);
     let _ = std::fs::remove_file(path);
 }
 

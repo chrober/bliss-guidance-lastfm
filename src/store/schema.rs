@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 pub const BUSY_TIMEOUT_MILLIS: i64 = 5_000;
 
 pub fn initialize(
@@ -10,6 +10,30 @@ pub fn initialize(
     created_at: i64,
     busy_timeout_millis: i64,
 ) -> Result<(), String> {
+    let has_metadata: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='metadata')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("cannot inspect Last.fm graph metadata: {error}"))?;
+    if has_metadata {
+        let version: Option<i64> = connection
+            .query_row(
+                "SELECT schema_version FROM metadata WHERE metadata_id=1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| format!("cannot read Last.fm graph schema version: {error}"))?;
+        if let Some(version) = version {
+            if version > SCHEMA_VERSION {
+                return Err(format!(
+                    "unsupported Last.fm graph schema version {version}; expected {SCHEMA_VERSION}"
+                ));
+            }
+        }
+    }
     connection
         .execute_batch(&format!(
             r#"
@@ -85,6 +109,27 @@ pub fn initialize(
             CREATE INDEX IF NOT EXISTS artist_similarity_edges_target
                 ON artist_similarity_edges(target_artist_id);
 
+            CREATE TABLE IF NOT EXISTS lastmix_artist_observations (
+                source_artist_id INTEGER PRIMARY KEY REFERENCES artists(artist_id) ON DELETE CASCADE,
+                acquisition_source TEXT NOT NULL CHECK (acquisition_source = 'lastmix'),
+                source_name TEXT NOT NULL,
+                source_mbid TEXT,
+                observed_at_ms INTEGER NOT NULL,
+                requested_limit INTEGER NOT NULL,
+                payload_hash TEXT NOT NULL,
+                retained_payload_bytes INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS lastmix_artist_edges (
+                source_artist_id INTEGER NOT NULL REFERENCES lastmix_artist_observations(source_artist_id) ON DELETE CASCADE,
+                target_artist_id INTEGER NOT NULL REFERENCES artists(artist_id) ON DELETE RESTRICT,
+                rank INTEGER NOT NULL CHECK (rank > 0),
+                match_score REAL,
+                observed_name TEXT NOT NULL,
+                observed_mbid TEXT,
+                PRIMARY KEY (source_artist_id, rank)
+            );
+            CREATE INDEX IF NOT EXISTS lastmix_artist_edges_target ON lastmix_artist_edges(target_artist_id);
+
             CREATE TABLE IF NOT EXISTS library_snapshots (
                 snapshot_id TEXT PRIMARY KEY,
                 library_identity TEXT NOT NULL,
@@ -134,6 +179,14 @@ pub fn initialize(
             .map_err(|error| {
                 format!("cannot remove persisted Last.fm track-similarity data: {error}")
             })?;
+        connection
+            .execute(
+                "UPDATE metadata SET schema_version = ?1 WHERE metadata_id = 1",
+                [SCHEMA_VERSION],
+            )
+            .map_err(|error| format!("cannot record Last.fm graph schema migration: {error}"))?;
+    }
+    if actual == 2 {
         connection
             .execute(
                 "UPDATE metadata SET schema_version = ?1 WHERE metadata_id = 1",

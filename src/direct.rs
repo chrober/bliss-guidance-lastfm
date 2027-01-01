@@ -7,7 +7,7 @@ use crate::lastfm_api::{
 };
 use crate::store::{
     ArtistEdgeWrite, ArtistIdentity, ArtistObservationRecord, ArtistObservationWrite, GraphStore,
-    ObservationStatus, ObservationValidation,
+    LastMixEdgeWrite, LastMixObservationWrite, ObservationStatus, ObservationValidation,
 };
 use bliss_playlist_guidance_spi::{Anchor, Candidate, Diagnostics, ScoreContext};
 use serde_json::Value;
@@ -225,6 +225,10 @@ enum FetchTask {
         artist: String,
         artist_mbid: Option<String>,
         existing: Option<ArtistObservationRecord>,
+        #[serde(default)]
+        lastmix_observation: bool,
+        #[serde(default)]
+        observed_at_ms: Option<i64>,
     },
 }
 
@@ -514,6 +518,8 @@ impl DirectPrepared {
                 artist: artist.clone(),
                 artist_mbid: mbid.clone(),
                 existing: existing.clone(),
+                lastmix_observation: false,
+                observed_at_ms: None,
             };
             let complete = existing.as_ref().is_some_and(|value| {
                 options
@@ -997,6 +1003,93 @@ pub fn persist_pending_writes(
     persist_pending_writes_inner(options, pending, false, 0, None)
 }
 
+/// Convert successful LastMix artist responses into detached graph writes.
+/// Their cache age is unknown, so they cannot replace direct-API observations
+/// or be treated as freshly validated.
+pub fn lastmix_pending_writes(
+    observations: &[Value],
+    configured_limit: u32,
+) -> Result<Value, String> {
+    let mut writes = Vec::new();
+    let limit = if configured_limit == 0 {
+        25
+    } else {
+        configured_limit.min(25)
+    };
+    for observation in observations {
+        let Some(artist) = observation
+            .get("artist")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        else {
+            continue;
+        };
+        let mbid = observation
+            .get("artist_mbid")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let mut results = Vec::new();
+        if let Some(similar) = observation.get("similar").and_then(Value::as_array) {
+            for item in similar.iter().take(limit as usize) {
+                let Some(name) = item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                else {
+                    continue;
+                };
+                let score = item
+                    .get("score")
+                    .and_then(|v| {
+                        v.as_f64()
+                            .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
+                    })
+                    .filter(|v| v.is_finite() && (0.0..=1.0).contains(v));
+                results.push(SimilarArtist {
+                    name: name.to_owned(),
+                    mbid: item
+                        .get("mbid")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                    score,
+                });
+            }
+        }
+        if results.is_empty() {
+            continue;
+        }
+        let count = results.len() as u32;
+        writes.push((
+            FetchTask::Artist {
+                key: artist_key(artist, mbid.as_deref()),
+                source_id: 0,
+                artist: artist.to_owned(),
+                artist_mbid: mbid,
+                existing: None,
+                lastmix_observation: true,
+                observed_at_ms: observation
+                    .get("observed_at_ms")
+                    .and_then(Value::as_i64)
+                    .filter(|value| *value > 0)
+                    .or_else(|| Some((unix_seconds() as i64).saturating_mul(1000))),
+            },
+            FetchResponse::Artist(ResponseEnvelope {
+                status: ResponseStatus::Modified,
+                results,
+                requested_limit: limit,
+                actual_result_count: count,
+                headers: crate::lastfm_api::ResponseHeaders {
+                    cache_control: Some("max-age=0".into()),
+                    ..Default::default()
+                },
+            }),
+        ));
+    }
+    serde_json::to_value(writes).map_err(|error| error.to_string())
+}
+
 fn persist_pending_writes_inner(
     options: &DirectOptions,
     pending: Value,
@@ -1064,6 +1157,26 @@ fn persist_pending_writes_inner(
                     continue;
                 }
                 let library = *library.as_ref().map_err(Clone::clone)?;
+                if let (
+                    Some(library),
+                    FetchTask::Artist {
+                        artist,
+                        artist_mbid,
+                        lastmix_observation: true,
+                        ..
+                    },
+                ) = (library, &task)
+                {
+                    if library
+                        .matching(&ArtistIdentity {
+                            name: artist.clone(),
+                            mbid: artist_mbid.clone(),
+                        })
+                        .is_none()
+                    {
+                        continue;
+                    }
+                }
                 let _budget = if budget_already_locked {
                     None
                 } else {
@@ -1079,17 +1192,118 @@ fn persist_pending_writes_inner(
                     artist,
                     artist_mbid,
                     existing,
+                    lastmix_observation,
                     ..
                 } = &mut task
                 {
-                    *source_id = store.resolve_or_create_artist(
-                        &ArtistIdentity {
-                            name: artist.clone(),
-                            mbid: artist_mbid.clone(),
-                        },
-                        now,
-                    )?;
+                    let identity = ArtistIdentity {
+                        name: artist.clone(),
+                        mbid: artist_mbid.clone(),
+                    };
+                    *source_id = if *lastmix_observation {
+                        match store.find_artist(&identity)? {
+                            Some(id) => id,
+                            None => store.resolve_or_create_artist(&identity, now)?,
+                        }
+                    } else {
+                        store.resolve_or_create_artist(&identity, now)?
+                    };
                     *existing = store.artist_observation(*source_id)?;
+                }
+                if let (
+                    FetchTask::Artist {
+                        source_id,
+                        artist,
+                        artist_mbid,
+                        key,
+                        observed_at_ms,
+                        lastmix_observation: true,
+                        ..
+                    },
+                    FetchResponse::Artist(value),
+                ) = (&task, &response)
+                {
+                    let mut edges = Vec::new();
+                    for (index, target) in value.results.iter().enumerate() {
+                        let identity = ArtistIdentity {
+                            name: target.name.clone(),
+                            mbid: target.mbid.clone(),
+                        };
+                        let resolved = match library {
+                            Some(library) => match library.matching(&identity) {
+                                Some(local) => local,
+                                None => continue,
+                            },
+                            None => &identity,
+                        };
+                        let target_id = match store.find_artist(resolved)? {
+                            Some(id) => id,
+                            None => store.resolve_or_create_artist(resolved, now)?,
+                        };
+                        edges.push(LastMixEdgeWrite {
+                            target_artist_id: target_id,
+                            rank: index as u32 + 1,
+                            match_score: target.score,
+                            observed_name: target.name.clone(),
+                            observed_mbid: target.mbid.clone(),
+                        });
+                    }
+                    let rows = value
+                        .results
+                        .iter()
+                        .enumerate()
+                        .map(|(index, target)| {
+                            (
+                                target.mbid.as_deref().unwrap_or(""),
+                                target.name.as_str(),
+                                index as u32 + 1,
+                                target.score,
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    let hash = canonical_artist_payload_hash("artist.getSimilar", key, &rows);
+                    let remaining = options
+                        .budget_bytes
+                        .saturating_sub(cache.bytes(now)?)
+                        .saturating_sub(queued);
+                    let mut projection = observation_write(value, hash.clone(), now, now);
+                    projection.acquisition_source = "lastmix".to_owned();
+                    match store.replace_lastmix_observation_with_budget(
+                        *source_id,
+                        &LastMixObservationWrite {
+                            source: ArtistIdentity {
+                                name: artist.clone(),
+                                mbid: artist_mbid.clone(),
+                            },
+                            observed_at_ms: observed_at_ms.unwrap_or(now.saturating_mul(1000)),
+                            requested_limit: value.requested_limit,
+                            payload_hash: hash,
+                            projection,
+                        },
+                        &edges,
+                        remaining,
+                    )? {
+                        None => continue,
+                        Some(false) => {
+                            return Err(
+                                "Last.fm artist result exceeded the configured storage limit"
+                                    .into(),
+                            )
+                        }
+                        Some(true) => {
+                            let stored = edges
+                                .iter()
+                                .map(|edge| edge.target_artist_id)
+                                .collect::<std::collections::HashSet<_>>()
+                                .len();
+                            if library.is_some() {
+                                reports.push(serde_json::json!({"artist":artist,"returned":value.results.len(),"stored":stored,"excluded_non_library":value.results.len().saturating_sub(edges.len())}));
+                            } else {
+                                reports.push(serde_json::json!({"event":"lastmix_artist_stored","artist":artist,"stored":stored}));
+                            }
+                            continue;
+                        }
+                    }
                 }
                 let stored = persist_response(
                     &mut store,
@@ -1243,6 +1457,7 @@ fn persist_response(
                 source_id,
                 key,
                 existing,
+                lastmix_observation,
                 ..
             },
             FetchResponse::Artist(response),
@@ -1287,9 +1502,15 @@ fn persist_response(
                 .collect::<Vec<_>>();
             let hash = canonical_artist_payload_hash("artist.getSimilar", key, &hash_rows);
             if storage_scope != StorageScope::LocalArtistsOnly
-                && existing
-                    .as_ref()
-                    .is_some_and(|value| value.payload_hash == hash)
+                && existing.as_ref().is_some_and(|value| {
+                    value.payload_hash == hash
+                        && value.acquisition_source
+                            == if *lastmix_observation {
+                                "lastmix"
+                            } else {
+                                "api_key"
+                            }
+                })
             {
                 store.revalidate_artist_observation(
                     *source_id,
@@ -1330,19 +1551,19 @@ fn persist_response(
                     match_score: target.score,
                 });
             }
+            let mut observation = observation_write(response, hash, now, expiry);
+            if *lastmix_observation {
+                observation.acquisition_source = "lastmix".to_owned();
+            }
             if let Some(budget_bytes) = budget_bytes {
                 store.replace_artist_observation_with_budget(
                     *source_id,
-                    &observation_write(response, hash, now, expiry),
+                    &observation,
                     &edges,
                     budget_bytes,
                 )
             } else {
-                store.replace_artist_observation(
-                    *source_id,
-                    &observation_write(response, hash, now, expiry),
-                    &edges,
-                )?;
+                store.replace_artist_observation(*source_id, &observation, &edges)?;
                 Ok(true)
             }
         }
@@ -1368,6 +1589,8 @@ pub(crate) fn persist_artist_response(
         artist: source.name.clone(),
         artist_mbid: source.mbid.clone(),
         existing,
+        lastmix_observation: false,
+        observed_at_ms: None,
     };
     let stored = persist_response(
         store,
@@ -1619,6 +1842,622 @@ fn optional_refresh_days(
 #[cfg(test)]
 mod log_tests {
     use super::*;
+
+    #[test]
+    fn local_only_compaction_removes_external_lastmix_edges_without_breaking_graph() {
+        let path = std::env::temp_dir().join(format!(
+            "lastmix-local-compact-{}-{}.sqlite",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let options=DirectOptions::from_prepare_options(&serde_json::json!({"acquisition_mode":"direct", "store_path":path,
+            "storage_scope":"all_returned_artists", "request_deadline_ms":100, "max_concurrent_requests":1})).unwrap();
+        let raw = serde_json::json!({"artist":"Source", "observed_at_ms":1000, "similar":[{"name":"Local","score":0.9},{"name":"External","score":0.8}]});
+        persist_pending_writes(&options, lastmix_pending_writes(&[raw], 25).unwrap()).unwrap();
+        let mut store = GraphStore::open(&path).unwrap();
+        let source = store
+            .find_artist(&ArtistIdentity {
+                name: "Source".into(),
+                mbid: None,
+            })
+            .unwrap()
+            .unwrap();
+        let local = store
+            .find_artist(&ArtistIdentity {
+                name: "Local".into(),
+                mbid: None,
+            })
+            .unwrap()
+            .unwrap();
+        store
+            .replace_library_membership("snapshot", "library", 1, &[source, local])
+            .unwrap();
+        store.checkpoint_and_compact(0, true).unwrap();
+        assert!(store
+            .find_artist(&ArtistIdentity {
+                name: "External".into(),
+                mbid: None
+            })
+            .unwrap()
+            .is_none());
+        drop(store);
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let name: String = db
+            .query_row("SELECT observed_name FROM lastmix_artist_edges", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(name, "Local");
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn compaction_trims_lastmix_archive_and_recalculates_budget() {
+        let path = std::env::temp_dir().join(format!(
+            "lastmix-compact-{}-{}.sqlite",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let options=DirectOptions::from_prepare_options(&serde_json::json!({"acquisition_mode":"direct", "store_path":path,
+            "storage_scope":"all_returned_artists", "request_deadline_ms":100, "max_concurrent_requests":1})).unwrap();
+        let raw = serde_json::json!({"artist":"Source", "observed_at_ms":1000, "similar":[{"name":"One","score":0.9},{"name":"Two","score":0.8}]});
+        persist_pending_writes(&options, lastmix_pending_writes(&[raw], 25).unwrap()).unwrap();
+        let mut store = GraphStore::open(&path).unwrap();
+        let before = store.retained_lastfm_bytes().unwrap();
+        store.checkpoint_and_compact(1, false).unwrap();
+        let after = store.retained_lastfm_bytes().unwrap();
+        assert!(after < before);
+        drop(store);
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let count: i64 = db
+            .query_row("SELECT count(*) FROM lastmix_artist_edges", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 1);
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn deferred_lastmix_write_preserves_receipt_time_and_provenance_after_scan() {
+        let dir = std::env::temp_dir().join(format!(
+            "lastmix-deferred-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let graph = dir.join("graph.sqlite");
+        let library = dir.join("library.sqlite");
+        let mut options = DirectOptions::from_prepare_options(&serde_json::json!({"acquisition_mode":"direct", "store_path":graph,
+            "storage_scope":"local_artists_only", "request_deadline_ms":100, "max_concurrent_requests":1})).unwrap();
+        let raw = serde_json::json!({"artist":"Source", "artist_mbid":"source", "observed_at_ms":1234567890000_i64,
+            "similar":[{"name":"Target", "mbid":"target", "score":0.8}]});
+        let reports =
+            persist_pending_writes(&options, lastmix_pending_writes(&[raw], 25).unwrap()).unwrap();
+        assert_eq!(reports[0]["event"], "artist_deferred");
+        let db = rusqlite::Connection::open(&library).unwrap();
+        db.execute_batch("CREATE TABLE contributors(id INTEGER PRIMARY KEY,name TEXT,musicbrainz_id TEXT); CREATE TABLE tracks(id INTEGER PRIMARY KEY,remote INTEGER); CREATE TABLE contributor_track(contributor INTEGER,track INTEGER); INSERT INTO tracks VALUES(1,0); INSERT INTO contributors VALUES(1,'Source','source'),(2,'Target','target'); INSERT INTO contributor_track VALUES(1,1),(2,1);").unwrap();
+        drop(db);
+        options.library_db_path = Some(library.to_string_lossy().into_owned());
+        drain_queued_artists(&options).unwrap();
+        let db = rusqlite::Connection::open(&graph).unwrap();
+        let (origin, at): (String, i64) = db
+            .query_row(
+                "SELECT acquisition_source,observed_at_ms FROM lastmix_artist_observations",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((origin.as_str(), at), ("lastmix", 1234567890000));
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn lastmix_budget_counts_the_larger_original_payload_when_canonical_name_differs() {
+        let path = std::env::temp_dir().join(format!(
+            "lastmix-accounting-{}-{}.sqlite",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let options = DirectOptions::from_prepare_options(&serde_json::json!({"acquisition_mode":"direct", "store_path":path,
+            "storage_scope":"all_returned_artists", "request_deadline_ms":100, "max_concurrent_requests":1})).unwrap();
+        let store = GraphStore::open(&path).unwrap();
+        store
+            .resolve_or_create_artist(
+                &ArtistIdentity {
+                    name: "X".into(),
+                    mbid: Some("same-id".into()),
+                },
+                1,
+            )
+            .unwrap();
+        drop(store);
+        let raw = serde_json::json!({"artist":"Source", "observed_at_ms":1234,
+            "similar":[{"name":"An exceptionally long name returned by LastMix", "mbid":"same-id", "score":0.9}]});
+        persist_pending_writes(&options, lastmix_pending_writes(&[raw], 25).unwrap()).unwrap();
+        let store = GraphStore::open(&path).unwrap();
+        let total = store.retained_lastfm_bytes().unwrap();
+        drop(store);
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let source_size: i64 = db
+            .query_row(
+                "SELECT retained_payload_bytes FROM lastmix_artist_observations",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            total >= source_size as u64,
+            "retained usage must include the complete original LastMix payload"
+        );
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn lastmix_replacement_with_same_data_size_does_not_temporarily_double_budget() {
+        let path = std::env::temp_dir().join(format!(
+            "lastmix-budget-replace-{}-{}.sqlite",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut options = DirectOptions::from_prepare_options(&serde_json::json!({"acquisition_mode":"direct", "store_path":path,
+            "storage_scope":"all_returned_artists", "request_deadline_ms":100, "max_concurrent_requests":1})).unwrap();
+        let input =
+            |name| serde_json::json!({"artist":"Source", "similar":[{"name":name,"score":0.8}]});
+        persist_pending_writes(
+            &options,
+            lastmix_pending_writes(&[input("First")], 25).unwrap(),
+        )
+        .unwrap();
+        options.budget_bytes = GraphStore::open(&path)
+            .unwrap()
+            .retained_lastfm_bytes()
+            .unwrap();
+        assert!(persist_pending_writes(
+            &options,
+            lastmix_pending_writes(&[input("Other")], 25).unwrap()
+        )
+        .is_ok());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn lastmix_budget_rejection_keeps_both_prior_views() {
+        let path = std::env::temp_dir().join(format!(
+            "lastmix-budget-rollback-{}-{}.sqlite",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut options = DirectOptions::from_prepare_options(&serde_json::json!({"acquisition_mode":"direct", "store_path":path,
+            "storage_scope":"all_returned_artists", "request_deadline_ms":100, "max_concurrent_requests":1})).unwrap();
+        let input =
+            |name| serde_json::json!({"artist":"Source", "similar":[{"name":name,"score":0.8}]});
+        persist_pending_writes(
+            &options,
+            lastmix_pending_writes(&[input("First")], 25).unwrap(),
+        )
+        .unwrap();
+        let store = GraphStore::open(&path).unwrap();
+        let id = store
+            .find_artist(&ArtistIdentity {
+                name: "Source".into(),
+                mbid: None,
+            })
+            .unwrap()
+            .unwrap();
+        let before = store.artist_observation(id).unwrap().unwrap();
+        options.budget_bytes = store.retained_lastfm_bytes().unwrap();
+        drop(store);
+        assert!(persist_pending_writes(
+            &options,
+            lastmix_pending_writes(&[input("A much longer artist name than the original")], 25)
+                .unwrap()
+        )
+        .is_err());
+        let store = GraphStore::open(&path).unwrap();
+        assert_eq!(store.artist_observation(id).unwrap().unwrap(), before);
+        drop(store);
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let name: String = db
+            .query_row(
+                "SELECT observed_name FROM lastmix_artist_edges WHERE source_artist_id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(name, "First");
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn bounded_lastmix_preserves_complete_direct_observation_and_keeps_separate_provenance() {
+        let path = std::env::temp_dir().join(format!(
+            "lastmix-wide-{}-{}.sqlite",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let options = DirectOptions::from_prepare_options(&serde_json::json!({"acquisition_mode":"direct", "store_path":path,
+            "storage_scope":"all_returned_artists", "request_deadline_ms":100, "max_concurrent_requests":1})).unwrap();
+        let mut store = GraphStore::open(&path).unwrap();
+        let source = store
+            .resolve_or_create_artist(
+                &ArtistIdentity {
+                    name: "Source".into(),
+                    mbid: Some("source-id".into()),
+                },
+                10,
+            )
+            .unwrap();
+        let mut edges = Vec::new();
+        for i in 1..=50 {
+            let id = store
+                .resolve_or_create_artist(
+                    &ArtistIdentity {
+                        name: format!("API {i}"),
+                        mbid: Some(format!("api-{i}")),
+                    },
+                    10,
+                )
+                .unwrap();
+            edges.push(ArtistEdgeWrite {
+                target_artist_id: id,
+                rank: i,
+                match_score: Some(0.7),
+            });
+        }
+        let original = ArtistObservationWrite {
+            fetched_at: 20,
+            validated_at: 30,
+            changed_at: 20,
+            expires_at: 100,
+            etag: Some("etag".into()),
+            last_modified: None,
+            payload_hash: "api-hash".into(),
+            acquisition_source: "api_key".into(),
+            requested_limit: 50,
+            actual_result_count: 50,
+            result_status: ObservationStatus::Positive,
+        };
+        store
+            .replace_artist_observation(source, &original, &edges)
+            .unwrap();
+        let before = store.artist_observation(source).unwrap().unwrap();
+        drop(store);
+        let lastmix = serde_json::json!({"artist":"Source", "artist_mbid":"source-id", "observed_at_ms":1234567890000_i64,
+            "similar":[{"name":"LastMix only", "mbid":"lastmix-id", "score":0.9}]});
+        persist_pending_writes(&options, lastmix_pending_writes(&[lastmix], 25).unwrap()).unwrap();
+        let store = GraphStore::open(&path).unwrap();
+        assert_eq!(
+            store.artist_observation(source).unwrap().unwrap(),
+            before,
+            "bounded LastMix result must not shorten or revalidate direct API data"
+        );
+        assert_eq!(before.edges.len(), 50);
+        drop(store);
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let (origin, observed, count): (String,i64,i64) = db.query_row("SELECT acquisition_source, observed_at_ms, (SELECT count(*) FROM lastmix_artist_edges WHERE source_artist_id=?1) FROM lastmix_artist_observations WHERE source_artist_id=?1", [source], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        assert_eq!(
+            (origin.as_str(), observed, count),
+            ("lastmix", 1234567890000, 1)
+        );
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn late_older_lastmix_write_cannot_replace_newer_observation() {
+        let path = std::env::temp_dir().join(format!(
+            "lastmix-order-{}-{}.sqlite",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let options = DirectOptions::from_prepare_options(&serde_json::json!({"acquisition_mode":"direct", "store_path":path,
+            "storage_scope":"all_returned_artists", "request_deadline_ms":100, "max_concurrent_requests":1})).unwrap();
+        let observation = |when, target| serde_json::json!({"artist":"Source", "observed_at_ms":when, "similar":[{"name":target,"score":0.8}]});
+        persist_pending_writes(
+            &options,
+            lastmix_pending_writes(&[observation(2000, "New")], 25).unwrap(),
+        )
+        .unwrap();
+        persist_pending_writes(
+            &options,
+            lastmix_pending_writes(&[observation(1000, "Old")], 25).unwrap(),
+        )
+        .unwrap();
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let (at, name): (i64,String) = db.query_row("SELECT o.observed_at_ms, e.observed_name FROM lastmix_artist_observations o JOIN lastmix_artist_edges e USING (source_artist_id)", [], |r| Ok((r.get(0)?,r.get(1)?))).unwrap();
+        assert_eq!((at, name.as_str()), (2000, "New"));
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn lastmix_preserves_each_returned_rank_and_original_target_identity() {
+        let path = std::env::temp_dir().join(format!(
+            "lastmix-aliases-{}-{}.sqlite",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let options = DirectOptions::from_prepare_options(&serde_json::json!({"acquisition_mode":"direct", "store_path":path,
+            "storage_scope":"all_returned_artists", "request_deadline_ms":100, "max_concurrent_requests":1})).unwrap();
+        let raw = serde_json::json!({"artist":"Source", "artist_mbid":"source", "observed_at_ms":1234,
+            "similar":[{"name":"Name A","mbid":"same-id","score":0.9},{"name":"Name B","mbid":"same-id","score":0.8}]});
+        persist_pending_writes(&options, lastmix_pending_writes(&[raw], 25).unwrap()).unwrap();
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let mut query = db.prepare("SELECT rank, observed_name, observed_mbid, match_score FROM lastmix_artist_edges ORDER BY rank").unwrap();
+        let rows = query
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, f64>(3)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (1, "Name A".into(), "same-id".into(), 0.9),
+                (2, "Name B".into(), "same-id".into(), 0.8)
+            ]
+        );
+        drop(query);
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn identical_direct_response_changes_provenance_without_erasing_lastmix_observation() {
+        let path = std::env::temp_dir().join(format!(
+            "lastmix-same-{}-{}.sqlite",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let options = DirectOptions::from_prepare_options(&serde_json::json!({"acquisition_mode":"direct", "store_path":path,
+            "storage_scope":"all_returned_artists", "request_deadline_ms":100, "max_concurrent_requests":1})).unwrap();
+        let raw = serde_json::json!({"artist":"Source", "observed_at_ms":1000, "similar":[{"name":"Target","score":0.8}]});
+        let pending = lastmix_pending_writes(&[raw], 25).unwrap();
+        persist_pending_writes(&options, pending.clone()).unwrap();
+        let mut direct = pending;
+        direct[0][0]["Artist"]["lastmix_observation"] = serde_json::json!(false);
+        direct[0][1]["Artist"]["headers"]["cache_control"] = serde_json::json!("max-age=3600");
+        persist_pending_writes(&options, direct).unwrap();
+        let store = GraphStore::open(&path).unwrap();
+        let source = store
+            .find_artist(&ArtistIdentity {
+                name: "Source".into(),
+                mbid: None,
+            })
+            .unwrap()
+            .unwrap();
+        let record = store.artist_observation(source).unwrap().unwrap();
+        assert_eq!(record.acquisition_source, "api_key");
+        assert!(record.expires_at > record.validated_at);
+        drop(store);
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let timestamp: i64 = db
+            .query_row(
+                "SELECT observed_at_ms FROM lastmix_artist_observations WHERE source_artist_id=?1",
+                [source],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(timestamp, 1000);
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn lastmix_local_only_never_stores_a_non_library_source() {
+        let dir = std::env::temp_dir().join(format!(
+            "lastmix-local-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let library = dir.join("library.sqlite");
+        let graph = dir.join("graph.sqlite");
+        let db = rusqlite::Connection::open(&library).unwrap();
+        db.execute_batch("CREATE TABLE contributors(id INTEGER PRIMARY KEY,name TEXT,musicbrainz_id TEXT); CREATE TABLE tracks(id INTEGER PRIMARY KEY,remote INTEGER); CREATE TABLE contributor_track(contributor INTEGER,track INTEGER); INSERT INTO tracks VALUES(1,0); INSERT INTO contributors VALUES(1,'Local','local-id'); INSERT INTO contributor_track VALUES(1,1);").unwrap();
+        drop(db);
+        let options = DirectOptions::from_prepare_options(&serde_json::json!({"acquisition_mode":"direct", "store_path":graph,
+            "library_db_path":library,"storage_scope":"local_artists_only", "request_deadline_ms":100, "max_concurrent_requests":1})).unwrap();
+        let writes = lastmix_pending_writes(
+            &[
+                serde_json::json!({"artist":"External", "artist_mbid":"external-id",
+            "similar":[{"name":"Local","mbid":"local-id","score":0.7}]}),
+            ],
+            25,
+        )
+        .unwrap();
+        persist_pending_writes(&options, writes).unwrap();
+        let store = GraphStore::open(&graph).unwrap();
+        assert!(store
+            .find_artist(&ArtistIdentity {
+                name: "External".into(),
+                mbid: Some("external-id".into())
+            })
+            .unwrap()
+            .is_none());
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn lastmix_respects_the_configured_result_limit() {
+        let observations = [serde_json::json!({"artist":"Source", "similar":[
+            {"name":"First","score":0.9}, {"name":"Second","score":0.8}, {"name":"Third","score":0.7}
+        ]})];
+        let limited = lastmix_pending_writes(&observations, 2).unwrap();
+        assert_eq!(limited[0][1]["Artist"]["requested_limit"], 2);
+        assert_eq!(
+            limited[0][1]["Artist"]["results"].as_array().unwrap().len(),
+            2
+        );
+        let unlimited = lastmix_pending_writes(&observations, 0).unwrap();
+        assert_eq!(unlimited[0][1]["Artist"]["requested_limit"], 25);
+        assert_eq!(
+            unlimited[0][1]["Artist"]["results"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+    }
+
+    #[test]
+    fn lastmix_respects_the_retained_data_budget() {
+        let path = std::env::temp_dir().join(format!(
+            "lastmix-budget-{}-{}.sqlite",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let options = DirectOptions::from_prepare_options(&serde_json::json!({"acquisition_mode":"direct", "store_path":path,
+            "storage_scope":"all_returned_artists", "budget_bytes":1, "request_deadline_ms":100, "max_concurrent_requests":1})).unwrap();
+        let writes = lastmix_pending_writes(
+            &[serde_json::json!({"artist":"Source", "similar":[{"name":"Related","score":0.7}]})],
+            25,
+        )
+        .unwrap();
+        assert!(persist_pending_writes(&options, writes)
+            .unwrap_err()
+            .contains("exceeded the configured storage limit"));
+        let store = GraphStore::open(&path).unwrap();
+        assert_eq!(store.retained_lastfm_bytes().unwrap(), 0);
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn lastmix_updates_its_own_observations_but_preserves_direct_data() {
+        let path = std::env::temp_dir().join(format!(
+            "lastmix-observation-{}-{}.sqlite",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let options = DirectOptions::from_prepare_options(&serde_json::json!({"acquisition_mode":"direct", "store_path":path,
+            "storage_scope":"all_returned_artists", "request_deadline_ms":100, "max_concurrent_requests":1})).unwrap();
+        let observation = |target: &str| {
+            serde_json::json!({"artist":"Source", "artist_mbid":"source-mbid",
+            "similar":[{"name":target, "mbid":target, "score":"0.8"}]})
+        };
+        let writes = lastmix_pending_writes(&[observation("First")], 25).unwrap();
+        persist_pending_writes(&options, writes).unwrap();
+        let graph = GraphStore::open_at(&path, 0).unwrap();
+        let id = graph
+            .find_artist(&ArtistIdentity {
+                name: "Source".into(),
+                mbid: Some("source-mbid".into()),
+            })
+            .unwrap()
+            .unwrap();
+        let first = graph.artist_observation(id).unwrap().unwrap();
+        assert_eq!(first.edges.len(), 1);
+        assert_eq!(first.edges[0].match_score, Some(0.8));
+        assert_eq!(first.requested_limit, 25);
+        assert_eq!(first.acquisition_source, "lastmix");
+        assert_eq!(
+            first.expires_at, first.validated_at,
+            "unknown LastMix cache age must not be treated as fresh"
+        );
+        drop(graph);
+        persist_pending_writes(
+            &options,
+            lastmix_pending_writes(&[observation("Replacement")], 25).unwrap(),
+        )
+        .unwrap();
+        let graph = GraphStore::open_at(&path, 0).unwrap();
+        let updated = graph.artist_observation(id).unwrap().unwrap();
+        assert_ne!(
+            updated.payload_hash, first.payload_hash,
+            "a later LastMix response updates its own observation"
+        );
+        drop(graph);
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute(
+            "UPDATE artist_queries SET acquisition_source = 'api_key' WHERE source_artist_id = ?1",
+            [id],
+        )
+        .unwrap();
+        drop(db);
+        persist_pending_writes(
+            &options,
+            lastmix_pending_writes(&[observation("Third")], 25).unwrap(),
+        )
+        .unwrap();
+        let graph = GraphStore::open_at(&path, 0).unwrap();
+        let preserved = graph.artist_observation(id).unwrap().unwrap();
+        assert_eq!(
+            preserved.payload_hash, updated.payload_hash,
+            "LastMix must not replace an API-key observation of unknown age"
+        );
+        assert_eq!(preserved.acquisition_source, "api_key");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let (source, observed_at, limit): (String, i64, u32) = db.query_row(
+            "SELECT acquisition_source, observed_at_ms, requested_limit FROM lastmix_artist_observations WHERE source_artist_id=?1",
+            [id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
+        assert_eq!(source, "lastmix");
+        assert!(observed_at > 0);
+        assert_eq!(limit, 25);
+        let target: String = db.query_row("SELECT a.canonical_name FROM lastmix_artist_edges e JOIN artists a ON a.artist_id=e.target_artist_id WHERE e.source_artist_id=?1", [id], |row| row.get(0)).unwrap();
+        assert_eq!(target, "Third");
+        drop(db);
+        assert_eq!(
+            lastmix_pending_writes(&[serde_json::json!({"artist":"Source", "similar":[]})], 25)
+                .unwrap(),
+            serde_json::json!([])
+        );
+        drop(graph);
+        let _ = std::fs::remove_file(path);
+    }
 
     #[test]
     fn warning_survives_when_info_events_fill_the_diagnostic_budget() {

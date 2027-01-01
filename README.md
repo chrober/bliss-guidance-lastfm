@@ -27,7 +27,7 @@ flowchart LR
     E -->|artifact prepare| P[bliss-guidance-lastfm]
     K[API key in child environment] -->|direct prepare| P
     F[(Last.fm API)] -->|direct prepare only| P
-    G[(lastfm-guidance.sqlite)] <-->|read-through and maintenance| P
+    G[(lastfm-guidance.sqlite)] <-->|direct read-through; both modes persist| P
     A[Route anchors\ntrack IDs and metadata] -->|prepare| P
     H -->|bounded candidates and context| P
     P -->|GuidanceSignal and diagnostics| H
@@ -36,11 +36,12 @@ flowchart LR
 The separately installed Lyrion provider owns the LastMix/API Key choice and
 its default channel settings. A compatible host owns opt-in and optional
 host/job overrides. In LastMix mode, trusted host integration resolves track-
-and artist-similarity observations against the frozen local inventory and
-writes only resolved candidate identities into `semantic-evidence-v1`.
+and artist-similarity evidence against the frozen local inventory; it also
+includes successful artist observations before candidate filtering for graph
+persistence. Only resolved candidate identities can produce guidance signals.
 
 This add-on consumes no Lyrion-plugin preference directly. In artifact mode, a
-trusted host passes a prepared artifact in an SPI v2 `prepare` descriptor with
+trusted host passes a prepared artifact in an SPI `prepare` descriptor with
 its expected SHA-256; the provider verifies the hash before decoding it. In
 direct mode, the trusted host passes non-secret connection limits and supplies
 the API key through the child process environment only.
@@ -59,6 +60,31 @@ source ID(s)`: it joins an anchor's artist MBID to an artist edge's MBID first,
 then uses a normalized artist-name fallback only when no MBID relation exists.
 The result is frozen for that provider session and reported as
 `track_artist_mappings` in prepared diagnostics.
+
+When explicitly enabled by trusted host options, LastMix artifact preparation
+also schedules its successful, non-empty artist observations for background
+graph persistence, without making network requests. At most 25 artists per
+source are retained, subject to a smaller configured limit, the storage budget
+and local-artist scope. LastMix does not provide a reliable response age: these
+observations are stored separately from direct API observations, with their
+local receipt time, source identity, target identities, ranks and scores. The
+receipt time is not a Last.fm fetch or validation time. A limited LastMix
+response never shortens or revalidates the direct API observation. Later
+LastMix responses may replace earlier LastMix observations; older responses
+cannot replace newer ones. Empty and failed responses do not replace data.
+The graph retains the latest observation per source, not a complete history of
+all responses. Graph schema version 3 migrates existing version 2 databases;
+older binaries cannot open the migrated graph. Back up the database before
+upgrading if a rollback may be necessary.
+
+Direct API observations remain in `artist_queries` and
+`artist_similarity_edges`, including their validation and expiry times. The
+separate `lastmix_artist_observations` and `lastmix_artist_edges` retain the
+LastMix receipt time, source and target names and MBIDs, ranks and scores.
+That receipt time does not indicate when Last.fm generated the data or whether
+LastMix returned a cached result. Both sets count toward the retained-data
+budget; maintenance applies the configured scope and result limit to both.
+The LastMix path does not read the graph or run a full library update.
 
 For each `score` request the add-on expands all applicable local context track
 IDs into those prepared artist source IDs. This includes global

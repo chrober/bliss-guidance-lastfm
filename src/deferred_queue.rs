@@ -73,10 +73,17 @@ fn sanitized(value: &Value) -> Result<(Value, u64), String> {
     let bytes = serde_json::to_vec(&retained)
         .map_err(|e| e.to_string())?
         .len() as u64;
-    Ok((
-        json!([{"Artist":{"key":key,"artist":artist,"artist_mbid":mbid,"source_id":0,"existing":null}}, {"Artist":response}]),
-        bytes,
-    ))
+    let mut safe = json!([{"Artist":{"key":key,"artist":artist,"artist_mbid":mbid,"source_id":0,"existing":null}}, {"Artist":response}]);
+    if task.get("lastmix_observation").and_then(Value::as_bool) == Some(true) {
+        let observed_at_ms = task
+            .get("observed_at_ms")
+            .and_then(Value::as_i64)
+            .filter(|value| *value > 0)
+            .ok_or("invalid LastMix receipt timestamp")?;
+        safe[0]["Artist"]["lastmix_observation"] = json!(true);
+        safe[0]["Artist"]["observed_at_ms"] = json!(observed_at_ms);
+    }
+    Ok((safe, bytes))
 }
 
 pub fn queue_directory(graph: &Path) -> Result<PathBuf, String> {

@@ -71,6 +71,23 @@ pub struct ArtistEdgeWrite {
     pub match_score: Option<f64>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct LastMixEdgeWrite {
+    pub target_artist_id: i64,
+    pub rank: u32,
+    pub match_score: Option<f64>,
+    pub observed_name: String,
+    pub observed_mbid: Option<String>,
+}
+
+pub struct LastMixObservationWrite {
+    pub source: ArtistIdentity,
+    pub observed_at_ms: i64,
+    pub requested_limit: u32,
+    pub payload_hash: String,
+    pub projection: ArtistObservationWrite,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ArtistEdgeRecord {
     pub target_artist_id: i64,
@@ -243,14 +260,7 @@ impl GraphStore {
     }
 
     pub fn retained_lastfm_bytes(&self) -> Result<u64, String> {
-        self.connection
-            .query_row(
-                "SELECT COALESCE(SUM(retained_payload_bytes), 0) FROM artist_queries",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .map(|value| value.max(0) as u64)
-            .map_err(|error| format!("cannot query retained Last.fm data size: {error}"))
+        retained_lastfm_bytes_on(&self.connection)
     }
 
     fn scalar_count(&self, sql: &str) -> Result<u64, String> {
@@ -368,6 +378,12 @@ impl GraphStore {
                     [artist_result_limit],
                 )
                 .map_err(|error| format!("cannot trim Last.fm artist edges: {error}"))?;
+            transaction
+                .execute(
+                    "DELETE FROM lastmix_artist_edges WHERE rank > ?1",
+                    [artist_result_limit],
+                )
+                .map_err(|error| format!("cannot trim LastMix artist edges: {error}"))?;
         }
         if local_artists_only {
             let has_snapshot: bool = transaction
@@ -383,6 +399,10 @@ impl GraphStore {
             transaction.execute(
                 "DELETE FROM artist_queries WHERE source_artist_id NOT IN (SELECT artist_id FROM library_artist_membership WHERE snapshot_id = (SELECT snapshot_id FROM library_snapshots ORDER BY created_at DESC, snapshot_id DESC LIMIT 1))", [],
             ).map_err(|error| format!("cannot trim non-library Last.fm artist queries: {error}"))?;
+            transaction.execute("DELETE FROM lastmix_artist_observations WHERE source_artist_id NOT IN (SELECT artist_id FROM library_artist_membership WHERE snapshot_id = (SELECT snapshot_id FROM library_snapshots ORDER BY created_at DESC, snapshot_id DESC LIMIT 1))", [])
+                .map_err(|error| format!("cannot trim non-library LastMix sources: {error}"))?;
+            transaction.execute("DELETE FROM lastmix_artist_edges WHERE target_artist_id NOT IN (SELECT artist_id FROM library_artist_membership WHERE snapshot_id = (SELECT snapshot_id FROM library_snapshots ORDER BY created_at DESC, snapshot_id DESC LIMIT 1))", [])
+                .map_err(|error| format!("cannot trim non-library LastMix targets: {error}"))?;
             transaction
                 .execute(
                     "DELETE FROM artist_similarity_edges WHERE target_artist_id NOT IN (SELECT artist_id FROM library_artist_membership WHERE snapshot_id = (SELECT snapshot_id FROM library_snapshots ORDER BY created_at DESC, snapshot_id DESC LIMIT 1))",
@@ -392,7 +412,7 @@ impl GraphStore {
         }
         let removed = if local_artists_only {
             transaction.execute(
-            "DELETE FROM artists WHERE NOT EXISTS (SELECT 1 FROM library_artist_membership m WHERE m.artist_id = artists.artist_id) AND NOT EXISTS (SELECT 1 FROM artist_queries q WHERE q.source_artist_id = artists.artist_id) AND NOT EXISTS (SELECT 1 FROM artist_similarity_edges e WHERE e.target_artist_id = artists.artist_id)", [],
+            "DELETE FROM artists WHERE NOT EXISTS (SELECT 1 FROM library_artist_membership m WHERE m.artist_id = artists.artist_id) AND NOT EXISTS (SELECT 1 FROM artist_queries q WHERE q.source_artist_id = artists.artist_id) AND NOT EXISTS (SELECT 1 FROM artist_similarity_edges e WHERE e.target_artist_id = artists.artist_id) AND NOT EXISTS (SELECT 1 FROM lastmix_artist_observations q WHERE q.source_artist_id = artists.artist_id) AND NOT EXISTS (SELECT 1 FROM lastmix_artist_edges e WHERE e.target_artist_id = artists.artist_id)", [],
         ).map_err(|error| format!("cannot remove orphaned Last.fm artists: {error}"))?
         } else {
             0
@@ -506,11 +526,11 @@ impl GraphStore {
                 continue;
             }
             transaction.execute(
-                "DELETE FROM library_artist_membership WHERE artist_id = ?1 AND NOT EXISTS (SELECT 1 FROM artist_queries WHERE source_artist_id = ?1) AND NOT EXISTS (SELECT 1 FROM artist_similarity_edges WHERE target_artist_id = ?1)",
+                "DELETE FROM library_artist_membership WHERE artist_id = ?1 AND NOT EXISTS (SELECT 1 FROM artist_queries WHERE source_artist_id = ?1) AND NOT EXISTS (SELECT 1 FROM artist_similarity_edges WHERE target_artist_id = ?1) AND NOT EXISTS (SELECT 1 FROM lastmix_artist_observations WHERE source_artist_id = ?1) AND NOT EXISTS (SELECT 1 FROM lastmix_artist_edges WHERE target_artist_id = ?1)",
                 [id],
             ).map_err(|e| format!("cannot remove obsolete library membership: {e}"))?;
             report.removed_orphans += transaction.execute(
-                "DELETE FROM artists WHERE artist_id = ?1 AND NOT EXISTS (SELECT 1 FROM library_artist_membership WHERE artist_id = ?1) AND NOT EXISTS (SELECT 1 FROM artist_queries WHERE source_artist_id = ?1) AND NOT EXISTS (SELECT 1 FROM artist_similarity_edges WHERE target_artist_id = ?1)",
+                "DELETE FROM artists WHERE artist_id = ?1 AND NOT EXISTS (SELECT 1 FROM library_artist_membership WHERE artist_id = ?1) AND NOT EXISTS (SELECT 1 FROM artist_queries WHERE source_artist_id = ?1) AND NOT EXISTS (SELECT 1 FROM artist_similarity_edges WHERE target_artist_id = ?1) AND NOT EXISTS (SELECT 1 FROM lastmix_artist_observations WHERE source_artist_id = ?1) AND NOT EXISTS (SELECT 1 FROM lastmix_artist_edges WHERE target_artist_id = ?1)",
                 [id]).map_err(|e| format!("cannot remove orphaned artist: {e}"))?;
         }
         transaction
@@ -743,6 +763,69 @@ impl GraphStore {
             .ok_or_else(|| "Last.fm retained-data budget is exhausted".to_owned())
     }
 
+    /// Retain the LastMix observation independently of the direct API result.
+    pub fn replace_lastmix_observation_with_budget(
+        &mut self,
+        source_id: i64,
+        observation: &LastMixObservationWrite,
+        edges: &[LastMixEdgeWrite],
+        budget_bytes: u64,
+    ) -> Result<Option<bool>, String> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| format!("cannot start LastMix observation transaction: {error}"))?;
+        let old: Option<i64> = tx
+            .query_row(
+                "SELECT observed_at_ms FROM lastmix_artist_observations WHERE source_artist_id=?1",
+                [source_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| format!("cannot inspect LastMix observation: {error}"))?;
+        if old.is_some_and(|value| value > observation.observed_at_ms) {
+            return Ok(None);
+        }
+        tx.execute("INSERT INTO lastmix_artist_observations(source_artist_id, acquisition_source, source_name, source_mbid, observed_at_ms, requested_limit, payload_hash) VALUES (?1,'lastmix',?2,?3,?4,?5,?6) ON CONFLICT(source_artist_id) DO UPDATE SET source_name=excluded.source_name, source_mbid=excluded.source_mbid, observed_at_ms=excluded.observed_at_ms, requested_limit=excluded.requested_limit, payload_hash=excluded.payload_hash", params![source_id,observation.source.name,observation.source.mbid,observation.observed_at_ms,observation.requested_limit,observation.payload_hash])
+            .map_err(|error| format!("cannot write LastMix observation: {error}"))?;
+        tx.execute(
+            "DELETE FROM lastmix_artist_edges WHERE source_artist_id=?1",
+            [source_id],
+        )
+        .map_err(|error| error.to_string())?;
+        let mut ordered = edges.iter().collect::<Vec<_>>();
+        ordered.sort_by_key(|edge| edge.rank);
+        for edge in ordered {
+            tx.execute("INSERT INTO lastmix_artist_edges(source_artist_id,target_artist_id,rank,match_score,observed_name,observed_mbid) VALUES (?1,?2,?3,?4,?5,?6)", params![source_id,edge.target_artist_id,edge.rank,edge.match_score,edge.observed_name,edge.observed_mbid]).map_err(|error| format!("cannot write LastMix edge: {error}"))?;
+        }
+        update_lastmix_payload_bytes(&tx, source_id)?;
+        let current: Option<String> = tx
+            .query_row(
+                "SELECT acquisition_source FROM artist_queries WHERE source_artist_id=?1",
+                [source_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        if current.as_deref().is_none_or(|value| value == "lastmix") {
+            let projected = edges
+                .iter()
+                .map(|edge| ArtistEdgeWrite {
+                    target_artist_id: edge.target_artist_id,
+                    rank: edge.rank,
+                    match_score: edge.match_score,
+                })
+                .collect::<Vec<_>>();
+            replace_artist_observation_on(&tx, source_id, &observation.projection, &projected)?;
+        }
+        if retained_lastfm_bytes_on(&tx)? > budget_bytes {
+            return Ok(Some(false));
+        }
+        tx.commit()
+            .map_err(|error| format!("cannot commit LastMix observation: {error}"))?;
+        Ok(Some(true))
+    }
+
     pub fn replace_artist_observation_with_budget(
         &mut self,
         source_artist_id: i64,
@@ -953,7 +1036,7 @@ impl GraphStore {
 fn retained_lastfm_bytes_on(connection: &Connection) -> Result<u64, String> {
     connection
         .query_row(
-            "SELECT COALESCE(SUM(retained_payload_bytes), 0) FROM artist_queries",
+            "SELECT (SELECT COALESCE(SUM(retained_payload_bytes),0) FROM artist_queries) + (SELECT COALESCE(SUM(CASE WHEN q.acquisition_source = 'lastmix' AND q.payload_hash = l.payload_hash AND (SELECT COUNT(*) FROM lastmix_artist_edges e WHERE e.source_artist_id=l.source_artist_id) = (SELECT COUNT(*) FROM artist_similarity_edges e WHERE e.query_id=q.query_id) THEN MAX(0,l.retained_payload_bytes-q.retained_payload_bytes) ELSE l.retained_payload_bytes END),0) FROM lastmix_artist_observations l LEFT JOIN artist_queries q ON q.source_artist_id=l.source_artist_id)",
             [],
             |row| row.get::<_, i64>(0),
         )
@@ -1148,6 +1231,42 @@ fn recalculate_all_artist_payload_bytes(connection: &Connection) -> Result<(), S
     for query_id in query_ids {
         update_artist_payload_bytes(connection, query_id)?;
     }
+    let mut statement = connection
+        .prepare("SELECT source_artist_id FROM lastmix_artist_observations")
+        .map_err(|error| error.to_string())?;
+    let ids = statement
+        .query_map([], |row| row.get::<_, i64>(0))
+        .map_err(|error| error.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())?;
+    drop(statement);
+    for id in ids {
+        update_lastmix_payload_bytes(connection, id)?;
+    }
+    Ok(())
+}
+
+fn update_lastmix_payload_bytes(connection: &Connection, source_id: i64) -> Result<(), String> {
+    let mut statement = connection.prepare("SELECT e.observed_mbid, e.observed_name, e.rank, e.match_score FROM lastmix_artist_edges e WHERE e.source_artist_id=?1 ORDER BY e.rank,e.target_artist_id")
+        .map_err(|error| error.to_string())?;
+    let results = statement
+        .query_map([source_id], |row| {
+            Ok(RetainedArtistResult {
+                mbid: row.get(0)?,
+                name: row.get(1)?,
+                rank: row.get(2)?,
+                score: row.get(3)?,
+            })
+        })
+        .map_err(|error| error.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())?;
+    let bytes = serialized_size(&RetainedPayload {
+        etag: None,
+        last_modified: None,
+        results,
+    })?;
+    connection.execute("UPDATE lastmix_artist_observations SET retained_payload_bytes=?2 WHERE source_artist_id=?1", params![source_id, bytes]).map_err(|error| error.to_string())?;
     Ok(())
 }
 

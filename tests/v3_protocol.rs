@@ -3,6 +3,88 @@ use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 
 #[test]
+fn jsonl_v3_lastmix_observations_are_persisted_by_background_worker() {
+    use bliss_guidance_lastfm::store::{ArtistIdentity, GraphStore};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    let dir = std::env::temp_dir().join(format!(
+        "lastmix-v3-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let artifact = dir.join("evidence.json");
+    let graph = dir.join("graph.sqlite");
+    let library = dir.join("library.sqlite");
+    let db = rusqlite::Connection::open(&library).unwrap();
+    db.execute_batch("CREATE TABLE contributors(id INTEGER PRIMARY KEY,name TEXT,musicbrainz_id TEXT); CREATE TABLE tracks(id INTEGER PRIMARY KEY,remote INTEGER); CREATE TABLE contributor_track(contributor INTEGER,track INTEGER); INSERT INTO tracks VALUES(1,0); INSERT INTO contributors VALUES(1,'Seed Artist','seed-mbid'); INSERT INTO contributor_track VALUES(1,1);").unwrap();
+    drop(db);
+    let bytes = serde_json::to_vec(&serde_json::json!({"schema_version":1,"edges":[],
+        "artist_observations":[{"artist":"Seed Artist","artist_mbid":"seed-mbid","similar":[
+            {"name":"Related Artist","mbid":"related-mbid","score":"0.75"}]}]}))
+    .unwrap();
+    std::fs::write(&artifact, &bytes).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_bliss-guidance-lastfm"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut exchange = |request: serde_json::Value| -> serde_json::Value {
+        writeln!(input, "{request}").unwrap();
+        input.flush().unwrap();
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+    let describe = exchange(serde_json::json!({"type":"describe", "spi_version":3,
+        "protocol":"bliss-guidance-jsonl-v3", "supported_scopes":["edge","global"],
+        "supported_host_policies":["bounded_influence"], "preparation_capabilities":[]}));
+    assert_eq!(describe["type"], "manifest");
+    let prepared = exchange(
+        serde_json::json!({"type":"prepare", "spi_version":3,"job_id":"lastmix",
+        "options":{"acquisition_mode":"artifact", "lastmix_graph_persistence":true, "store_path":graph,
+            "library_db_path":library,"storage_scope":"all_returned_artists", "budget_bytes":100000000},
+        "artifacts":[{"kind":"resolved-lastfm-evidence-v1", "path":artifact, "sha256":format!("{:x}",Sha256::digest(&bytes))}],
+        "resources":[], "anchors":[], "selected_channels":[{"channel":"lastfm_artist","policy":"bounded_influence","weight":0.5}]}),
+    );
+    assert_eq!(prepared["type"], "prepared", "{prepared}");
+    let limit = Instant::now() + Duration::from_secs(10);
+    let found = loop {
+        let result = GraphStore::open_at(&graph, 0).ok().and_then(|store| {
+            let id = store
+                .find_artist(&ArtistIdentity {
+                    name: "Seed Artist".into(),
+                    mbid: Some("seed-mbid".into()),
+                })
+                .ok()??;
+            if store.statistics().ok()?.library_artists != 1 {
+                return None;
+            }
+            store.artist_observation(id).ok()?
+        });
+        if result.is_some() || Instant::now() >= limit {
+            break result;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    .expect("detached worker must store the artist observation");
+    assert_eq!(found.acquisition_source, "lastmix");
+    assert_eq!(found.edges.len(), 1);
+    assert_eq!(found.edges[0].match_score, Some(0.75));
+    assert_eq!(
+        exchange(serde_json::json!({"type":"close","spi_version":3}))["type"],
+        "closed"
+    );
+    drop(input);
+    assert!(child.wait().unwrap().success());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn jsonl_v3_artifact_session_scores_a_host_admitted_track() {
     let path = std::env::temp_dir().join(format!("lastfm-v3-test-{}.json", std::process::id()));
     let bytes = serde_json::to_vec(&serde_json::json!({"schema_version":1,"edges":[
