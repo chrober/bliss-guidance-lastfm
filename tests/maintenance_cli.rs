@@ -522,7 +522,19 @@ fn graph_status_prunes_expired_track_cache_before_reporting_retained_payload() {
 }
 
 #[test]
-fn mutating_commands_require_api_key_mode_and_environment_except_confirmed_delete() {
+fn compact_is_available_without_api_credentials() {
+    let store=temp_path("compact-no-key","sqlite");
+    drop(bliss_guidance_lastfm::store::GraphStore::open(&store).unwrap());
+    let request_path=request(&store,serde_json::json!({"acquisition_mode":"artifact"}));
+    let output=run("compact",&request_path);
+    assert!(output.status.success(),"{}",String::from_utf8_lossy(&output.stdout));
+    assert!(store.exists());
+    let _=fs::remove_file(request_path);
+    let _=fs::remove_file(store);
+}
+
+#[test]
+fn sync_requires_api_key_and_delete_requires_confirmation() {
     let store = temp_path("guard", "sqlite");
     bliss_guidance_lastfm::store::GraphStore::open(&store).unwrap();
     let roots = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -531,7 +543,7 @@ fn mutating_commands_require_api_key_mode_and_environment_except_confirmed_delet
         &store,
         serde_json::json!({"acquisition_mode":"direct","roots_path":roots}),
     );
-    for command in ["sync", "compact"] {
+    for command in ["sync"] {
         let output = run(command, &request_path);
         assert!(!output.status.success());
         assert!(String::from_utf8_lossy(&output.stdout).contains("API key"));

@@ -352,7 +352,6 @@ fn sync(request: &GraphRequest, output: &mut impl Write) -> Result<(), String> {
 }
 
 fn compact(request: &GraphRequest, output: &mut impl Write) -> Result<(), String> {
-    request.require_api_key()?;
     emit_json(
         output,
         &GraphProgress::new("compact", "Preparing offline artist database cleanup"),
