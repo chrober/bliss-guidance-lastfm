@@ -1,5 +1,6 @@
 use bliss_guidance_lastfm::store::{
-    ArtistEdgeWrite, ArtistObservationWrite, GraphStore, ObservationStatus,
+    ArtistEdgeWrite, ArtistIdentity, ArtistObservationWrite, GraphStore, LastMixEdgeWrite,
+    LastMixObservationWrite, ObservationStatus,
 };
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -32,11 +33,117 @@ fn observation(payload_hash: &str, status: ObservationStatus) -> ArtistObservati
 }
 
 #[test]
+fn readonly_cache_can_read_both_independent_sources_without_modifying_graph() {
+    let path = database_path("readonly-both-sources");
+    let mut store = GraphStore::open(&path).unwrap();
+    let source = store.upsert_artist(Some("source-id"), "Source", 1).unwrap();
+    let api_target = store.upsert_artist(None, "API Target", 1).unwrap();
+    let mix_target = store.upsert_artist(None, "LastMix Target", 1).unwrap();
+    store
+        .replace_artist_observation(
+            source,
+            &observation("api", ObservationStatus::Positive),
+            &[ArtistEdgeWrite {
+                target_artist_id: api_target,
+                rank: 1,
+                match_score: Some(0.9),
+            }],
+        )
+        .unwrap();
+    let lastmix = LastMixObservationWrite {
+        source: ArtistIdentity {
+            mbid: Some("source-id".into()),
+            name: "Source".into(),
+        },
+        observed_at_ms: 1_700_000_123_456,
+        requested_limit: 25,
+        payload_hash: "lastmix".into(),
+        projection: observation("lastmix", ObservationStatus::Positive),
+    };
+    store
+        .replace_lastmix_observation_with_budget(
+            source,
+            &lastmix,
+            &[LastMixEdgeWrite {
+                target_artist_id: mix_target,
+                rank: 1,
+                match_score: Some(0.7),
+                observed_name: "Original LastMix Name".into(),
+                observed_mbid: None,
+            }],
+            u64::MAX,
+        )
+        .unwrap();
+    let statistics = store.statistics().unwrap();
+    assert_eq!(
+        statistics.artist_observations, 1,
+        "two sources share one artist root"
+    );
+    assert_eq!(
+        statistics.artist_edges, 2,
+        "distinct LastMix and API relationships are both counted"
+    );
+    drop(store);
+
+    let readonly = GraphStore::open_read_only(&path).unwrap();
+    assert_eq!(
+        readonly
+            .artist_observation(source)
+            .unwrap()
+            .unwrap()
+            .acquisition_source,
+        "api_key"
+    );
+    let found = readonly.lastmix_observation(source).unwrap().unwrap();
+    assert_eq!(found.observed_at_ms, 1_700_000_123_456);
+    assert_eq!(found.edges[0].observed_name, "Original LastMix Name");
+    assert_eq!(found.result_status, Some(ObservationStatus::Positive));
+    assert!(readonly.upsert_artist(None, "must not write", 1).is_err());
+    drop(readonly);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn migrates_v3_without_guessing_whether_filtered_lastmix_results_were_empty() {
+    let path = database_path("migrate-v3-negative");
+    let store = GraphStore::open(&path).unwrap();
+    let source = store.upsert_artist(None, "Source", 1).unwrap();
+    drop(store);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("DROP TABLE lastmix_artist_edges; DROP TABLE lastmix_artist_observations; CREATE TABLE lastmix_artist_observations (source_artist_id INTEGER PRIMARY KEY, acquisition_source TEXT NOT NULL, source_name TEXT NOT NULL, source_mbid TEXT, observed_at_ms INTEGER NOT NULL, requested_limit INTEGER NOT NULL, payload_hash TEXT NOT NULL, retained_payload_bytes INTEGER NOT NULL DEFAULT 0); CREATE TABLE lastmix_artist_edges (source_artist_id INTEGER NOT NULL, target_artist_id INTEGER NOT NULL, rank INTEGER NOT NULL, match_score REAL, observed_name TEXT NOT NULL, observed_mbid TEXT, PRIMARY KEY (source_artist_id,rank)); UPDATE metadata SET schema_version=3;").unwrap();
+    db.execute("INSERT INTO lastmix_artist_observations VALUES (?1,'lastmix','Source',NULL,1000,25,'old',0)", [source]).unwrap();
+    drop(db);
+    let before_migration = GraphStore::open_read_only(&path).unwrap();
+    assert_eq!(before_migration.schema_version().unwrap(), 3);
+    assert_eq!(
+        before_migration
+            .lastmix_observation(source)
+            .unwrap()
+            .unwrap()
+            .result_status,
+        None
+    );
+    drop(before_migration);
+    let migrated = GraphStore::open(&path).unwrap();
+    assert_eq!(migrated.schema_version().unwrap(), 4);
+    assert_eq!(
+        migrated
+            .lastmix_observation(source)
+            .unwrap()
+            .unwrap()
+            .result_status,
+        None
+    );
+    drop(migrated);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
 fn creates_versioned_schema_with_wal_and_busy_timeout() {
     let path = database_path("schema");
     let store = GraphStore::open(&path).unwrap();
 
-    assert_eq!(store.schema_version().unwrap(), 3);
+    assert_eq!(store.schema_version().unwrap(), 4);
     assert_eq!(store.journal_mode().unwrap(), "wal");
     assert!(store.busy_timeout_millis().unwrap() >= 5_000);
     for table in [
@@ -83,7 +190,7 @@ fn migrates_v2_graph_without_changing_direct_observation_or_freshness() {
     db.execute_batch("DROP TABLE lastmix_artist_edges; DROP TABLE lastmix_artist_observations; UPDATE metadata SET schema_version=2;").unwrap();
     drop(db);
     let migrated = GraphStore::open(&path).unwrap();
-    assert_eq!(migrated.schema_version().unwrap(), 3);
+    assert_eq!(migrated.schema_version().unwrap(), 4);
     assert_eq!(
         migrated.artist_observation(source).unwrap().unwrap(),
         before
@@ -321,7 +428,7 @@ fn migrates_v1_observations_and_backfills_retained_lastfm_bytes() {
     drop(connection);
 
     let store = GraphStore::open(&path).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 3);
+    assert_eq!(store.schema_version().unwrap(), 4);
     assert!(!store.has_table("tracks").unwrap());
     assert!(!store.has_table("track_queries").unwrap());
     assert!(!store.has_table("track_similarity_edges").unwrap());

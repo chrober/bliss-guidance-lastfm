@@ -24,10 +24,11 @@ contacts Last.fm only during `prepare`.
 flowchart LR
     S[Provider settings and host policy] --> H[Trusted native host]
     L[LastMix adapter] --> E[Resolved LastMix artifact]
+    G -->|read-artists cache lookup| L
     E -->|artifact prepare| P[bliss-guidance-lastfm]
     K[API key in child environment] -->|direct prepare| P
     F[(Last.fm API)] -->|direct prepare only| P
-    G[(lastfm-guidance.sqlite)] <-->|direct read-through; both modes persist| P
+    G[(lastfm-guidance.sqlite)] <-->|direct read-through; background persistence| P
     A[Route anchors\ntrack IDs and metadata] -->|prepare| P
     H -->|bounded candidates and context| P
     P -->|GuidanceSignal and diagnostics| H
@@ -62,7 +63,7 @@ The result is frozen for that provider session and reported as
 `track_artist_mappings` in prepared diagnostics.
 
 When explicitly enabled by trusted host options, LastMix artifact preparation
-also schedules its successful, non-empty artist observations for background
+also schedules its successful artist observations, including confirmed empty results, for background
 graph persistence, without making network requests. At most 25 artists per
 source are retained, subject to a smaller configured limit, the storage budget
 and local-artist scope. LastMix does not provide a reliable response age: these
@@ -71,10 +72,13 @@ local receipt time, source identity, target identities, ranks and scores. The
 receipt time is not a Last.fm fetch or validation time. A limited LastMix
 response never shortens or revalidates the direct API observation. Later
 LastMix responses may replace earlier LastMix observations; older responses
-cannot replace newer ones. Empty and failed responses do not replace data.
+cannot replace newer ones. Failed or malformed responses do not replace data.
 The graph retains the latest observation per source, not a complete history of
-all responses. Graph schema version 3 migrates existing version 2 databases;
-older binaries cannot open the migrated graph. Back up the database before
+all responses. Graph schema version 4 migrates earlier databases and records
+whether a LastMix response was empty; pre-existing zero-edge results retain an
+unknown status rather than being assumed empty. Read-only lookups can also read
+version 3 without migrating it. Older binaries cannot open the migrated graph;
+back up the database before
 upgrading if a rollback may be necessary.
 
 Direct API observations remain in `artist_queries` and
@@ -84,7 +88,8 @@ LastMix receipt time, source and target names and MBIDs, ranks and scores.
 That receipt time does not indicate when Last.fm generated the data or whether
 LastMix returned a cached result. Both sets count toward the retained-data
 budget; maintenance applies the configured scope and result limit to both.
-The LastMix path does not read the graph or run a full library update.
+The Lyrion LastMix adapter reads the graph with the bounded `read-artists`
+command before consulting LastMix; only API Key mode can run a full update.
 
 For each `score` request the add-on expands all applicable local context track
 IDs into those prepared artist source IDs. This includes global
@@ -139,14 +144,15 @@ selection.
 
 ## Offline artist graph maintenance
 
-The Lyrion provider can launch the API-key-only maintenance interface with a
-trusted request file:
+The Lyrion provider can launch graph operations with a trusted request file;
+only `sync` requires direct API Key mode:
 
 ```text
 bliss-guidance-lastfm graph status  --request request.json
 bliss-guidance-lastfm graph sync    --request request.json
 bliss-guidance-lastfm graph compact --request request.json
 bliss-guidance-lastfm graph delete  --request request.json
+bliss-guidance-lastfm graph read-artists --request request.json
 ```
 
 `sync` consumes a frozen `lastfm-library-artist-roots-v1` snapshot containing
@@ -176,8 +182,12 @@ are removed under lock on cache access and when graph status checks usage. An
 unreadable or unrecognized cache is preserved and reported as an accounting error.
 Separate concurrent writers can race between the SQLite and JSON checks.
 
-The maintenance and graph paths are unreachable in artifact/LastMix mode.
-That mode neither opens nor reports the SQLite graph.
+In LastMix mode, the adapter's asynchronous `read-artists` worker reads a
+bounded set of source artists in a consistent read-only snapshot. It receives
+separate API and LastMix observations; the adapter applies its configured
+freshness policy before building the artifact. LastMix does not expose its own
+HTTP cache age, so its intervals are measured from local receipt. Status,
+cleanup and deletion are also available without an API key; full sync is not.
 
 The SQLite store is deliberately artist-only: it persists artist identities,
 `artist.getSimilar` observations, directed artist edges, freshness data, and

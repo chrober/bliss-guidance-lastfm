@@ -28,6 +28,14 @@ pub struct GraphRequest {
     pub storage_scope: Option<String>,
     pub artist_refresh_days: Option<u32>,
     pub empty_artist_refresh_days: Option<u32>,
+    #[serde(default)]
+    pub artists: Vec<CacheArtist>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct CacheArtist {
+    pub name: String,
+    pub mbid: Option<String>,
 }
 
 impl GraphRequest {
@@ -78,8 +86,60 @@ pub fn run_graph_command(
         "sync" => sync(&request, output),
         "compact" => compact(&request, output),
         "delete" => delete(&request, output),
+        "read-artists" => read_artists(&request, output),
         _ => Err(format!("unsupported Last.fm graph command {command}")),
     }
+}
+
+fn read_artists(request: &GraphRequest, output: &mut impl Write) -> Result<(), String> {
+    if request.artists.len() > 1024
+        || request
+            .artists
+            .iter()
+            .any(|a| a.name.len() > 4096 || a.mbid.as_ref().is_some_and(|v| v.len() > 256))
+    {
+        return Err("Last.fm artist cache request exceeds limits".to_owned());
+    }
+    if !Path::new(&request.store_path).exists() {
+        return emit_json(output, &json!({"schema_version":1,"artists":[]}));
+    }
+    let store = GraphStore::open_read_only(&request.store_path)?;
+    store.begin_read_snapshot()?;
+    let identities: Vec<_> = request
+        .artists
+        .iter()
+        .map(|a| ArtistIdentity {
+            name: a.name.clone(),
+            mbid: a.mbid.clone(),
+        })
+        .collect();
+    let ids = store.find_artists(&identities)?;
+    let mut artists = Vec::new();
+    for (index, id) in ids.into_iter().enumerate() {
+        let Some(id) = id else { continue };
+        let direct = if let Some(obs) = store.artist_observation(id)? {
+            let mut results = Vec::new();
+            for edge in &obs.edges {
+                if let Some(target) = store.artist(edge.target_artist_id)? {
+                    results.push(json!({"name":target.canonical_name,"mbid":target.mbid,"rank":edge.rank,"score":edge.match_score}));
+                }
+            }
+            Some(
+                json!({"source":obs.acquisition_source,"validated_at":obs.validated_at,"expires_at":obs.expires_at,
+                "requested_limit":obs.requested_limit,"actual_result_count":obs.actual_result_count,
+                "empty":obs.result_status == ObservationStatus::Empty,"results":results}),
+            )
+        } else {
+            None
+        };
+        let lastmix = store.lastmix_observation(id)?.map(|obs| json!({
+            "observed_at_ms":obs.observed_at_ms,"requested_limit":obs.requested_limit,
+                "empty":obs.result_status.map(|status| status == ObservationStatus::Empty),
+            "results":obs.edges.iter().map(|edge| json!({"name":edge.observed_name,"mbid":edge.observed_mbid,"rank":edge.rank,"score":edge.match_score})).collect::<Vec<_>>()
+        }));
+        artists.push(json!({"index":index,"direct":direct,"lastmix":lastmix}));
+    }
+    emit_json(output, &json!({"schema_version":1,"artists":artists}))
 }
 
 fn status(request: &GraphRequest, output: &mut impl Write) -> Result<(), String> {

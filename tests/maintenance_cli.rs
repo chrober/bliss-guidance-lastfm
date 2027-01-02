@@ -37,6 +37,108 @@ fn run(command: &str, request: &std::path::Path) -> std::process::Output {
 }
 
 #[test]
+fn cache_lookup_reads_existing_artist_evidence_without_creating_a_missing_graph() {
+    use bliss_guidance_lastfm::store::{
+        ArtistEdgeWrite, ArtistIdentity, ArtistObservationWrite, GraphStore, LastMixEdgeWrite,
+        LastMixObservationWrite, ObservationStatus,
+    };
+    let path = temp_path("cache-read", "sqlite");
+    let request_path = request(
+        &path,
+        serde_json::json!({"artists":[{"name":"Source","mbid":"source-id"}]}),
+    );
+    let output = run("read-artists", &request_path);
+    assert!(output.status.success());
+    assert!(!path.exists());
+    let mut store = GraphStore::open(&path).unwrap();
+    let source = store.upsert_artist(Some("source-id"), "Source", 1).unwrap();
+    let target = store.upsert_artist(Some("target-id"), "Target", 1).unwrap();
+    store
+        .replace_artist_observation(
+            source,
+            &ArtistObservationWrite {
+                fetched_at: 100,
+                validated_at: 101,
+                changed_at: 102,
+                expires_at: 1000,
+                etag: None,
+                last_modified: None,
+                payload_hash: "fixture".into(),
+                acquisition_source: "api_key".into(),
+                requested_limit: 100,
+                actual_result_count: 1,
+                result_status: ObservationStatus::Positive,
+            },
+            &[ArtistEdgeWrite {
+                target_artist_id: target,
+                rank: 1,
+                match_score: Some(0.7),
+            }],
+        )
+        .unwrap();
+    let mix_target = store.upsert_artist(None, "LastMix Target", 1).unwrap();
+    store
+        .replace_lastmix_observation_with_budget(
+            source,
+            &LastMixObservationWrite {
+                source: ArtistIdentity {
+                    name: "Source".into(),
+                    mbid: Some("source-id".into()),
+                },
+                observed_at_ms: 123000,
+                requested_limit: 25,
+                payload_hash: "mix".into(),
+                projection: ArtistObservationWrite {
+                    fetched_at: 123,
+                    validated_at: 123,
+                    changed_at: 123,
+                    expires_at: 999,
+                    etag: None,
+                    last_modified: None,
+                    payload_hash: "mix".into(),
+                    acquisition_source: "lastmix".into(),
+                    requested_limit: 25,
+                    actual_result_count: 1,
+                    result_status: ObservationStatus::Positive,
+                },
+            },
+            &[LastMixEdgeWrite {
+                target_artist_id: mix_target,
+                rank: 1,
+                match_score: Some(0.5),
+                observed_name: "Original LastMix Target".into(),
+                observed_mbid: None,
+            }],
+            u64::MAX,
+        )
+        .unwrap();
+    drop(store);
+    let output = run("read-artists", &request_path);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["artists"][0]["direct"]["requested_limit"], 100);
+    assert_eq!(
+        value["artists"][0]["direct"]["results"][0]["name"],
+        "Target"
+    );
+    assert_eq!(
+        value["artists"][0]["direct"]["results"][0]["mbid"],
+        "target-id"
+    );
+    assert_eq!(
+        value["artists"][0]["lastmix"]["results"][0]["name"],
+        "Original LastMix Target"
+    );
+    assert_eq!(value["artists"][0]["lastmix"]["observed_at_ms"], 123000);
+    let _ = fs::remove_file(path);
+    let _ = fs::remove_file(request_path);
+}
+
+#[test]
 fn sync_counts_unique_resolved_library_artists_without_merging_distinct_mbids() {
     use bliss_guidance_lastfm::store::{ArtistObservationWrite, GraphStore, ObservationStatus};
     let store_path = temp_path("unique-roots", "sqlite");
@@ -523,14 +625,18 @@ fn graph_status_prunes_expired_track_cache_before_reporting_retained_payload() {
 
 #[test]
 fn compact_is_available_without_api_credentials() {
-    let store=temp_path("compact-no-key","sqlite");
+    let store = temp_path("compact-no-key", "sqlite");
     drop(bliss_guidance_lastfm::store::GraphStore::open(&store).unwrap());
-    let request_path=request(&store,serde_json::json!({"acquisition_mode":"artifact"}));
-    let output=run("compact",&request_path);
-    assert!(output.status.success(),"{}",String::from_utf8_lossy(&output.stdout));
+    let request_path = request(&store, serde_json::json!({"acquisition_mode":"artifact"}));
+    let output = run("compact", &request_path);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
     assert!(store.exists());
-    let _=fs::remove_file(request_path);
-    let _=fs::remove_file(store);
+    let _ = fs::remove_file(request_path);
+    let _ = fs::remove_file(store);
 }
 
 #[test]
@@ -543,11 +649,9 @@ fn sync_requires_api_key_and_delete_requires_confirmation() {
         &store,
         serde_json::json!({"acquisition_mode":"direct","roots_path":roots}),
     );
-    for command in ["sync"] {
-        let output = run(command, &request_path);
-        assert!(!output.status.success());
-        assert!(String::from_utf8_lossy(&output.stdout).contains("API key"));
-    }
+    let output = run("sync", &request_path);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("API key"));
 
     let delete_request = request(&store, serde_json::json!({"confirmed":true}));
     let output = run("delete", &delete_request);

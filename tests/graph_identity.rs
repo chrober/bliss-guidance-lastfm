@@ -103,9 +103,13 @@ fn batch_lookup_uses_mbids_first_and_only_unambiguous_name_fallbacks() {
             artist("Wrong display name", Some("ALPHA-MBID")),
             artist(" beta   artist ", None),
             artist("Missing", None),
+            artist("Alpha", Some("different-mbid")),
         ])
         .unwrap();
-    assert_eq!(found, vec![Some(mbid_artist), Some(name_artist), None]);
+    assert_eq!(
+        found,
+        vec![Some(mbid_artist), Some(name_artist), None, None]
+    );
 }
 
 #[test]

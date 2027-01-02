@@ -20,12 +20,12 @@ const PROGRAM: &str = env!("CARGO_PKG_NAME");
 fn version_metadata_json() -> String {
     let graph_schema = bliss_guidance_lastfm::store::SCHEMA_VERSION;
     format!(
-        "{{\"schema_version\":1,\"program\":\"{PROGRAM}\",\"version\":\"{PROVIDER_VERSION}\",\"provider_id\":\"{PROVIDER_ID}\",\"spi_version\":{V3_SPI_VERSION},\"acquisition_modes\":[\"artifact\",\"direct\"],\"offline_graph_schema_version\":{graph_schema},\"lastmix_artist_persistence\":true,\"artist_refresh_targets\":true,\"artist_graph_cleanup\":true,\"graph_commands\":[\"status\",\"sync\",\"compact\",\"delete\"],\"channel_policies\":{{\"lastfm_track\":[\"bounded_influence\"],\"lastfm_artist\":[\"bounded_influence\",\"target_share\"]}}}}"
+        "{{\"schema_version\":1,\"program\":\"{PROGRAM}\",\"version\":\"{PROVIDER_VERSION}\",\"provider_id\":\"{PROVIDER_ID}\",\"spi_version\":{V3_SPI_VERSION},\"acquisition_modes\":[\"artifact\",\"direct\"],\"offline_graph_schema_version\":{graph_schema},\"lastmix_artist_persistence\":true,\"lastmix_artist_cache_lookup\":true,\"artist_refresh_targets\":true,\"artist_graph_cleanup\":true,\"graph_commands\":[\"status\",\"sync\",\"compact\",\"delete\"],\"channel_policies\":{{\"lastfm_track\":[\"bounded_influence\"],\"lastfm_artist\":[\"bounded_influence\",\"target_share\"]}}}}"
     )
 }
 
 fn usage() -> &'static str {
-    "Usage:\n  bliss-guidance-lastfm version [--json]\n  bliss-guidance-lastfm graph <status|sync|compact|delete> --request <path>\n  bliss-guidance-lastfm"
+    "Usage:\n  bliss-guidance-lastfm version [--json]\n  bliss-guidance-lastfm graph <status|sync|compact|delete|read-artists> --request <path>\n  bliss-guidance-lastfm"
 }
 
 #[derive(Debug, Deserialize)]
@@ -1215,7 +1215,7 @@ mod tests {
         assert!(metadata.contains("\"provider_id\":\"lastfm-guidance\""));
         assert!(metadata.contains("\"spi_version\":3"));
         assert!(metadata.contains("\"acquisition_modes\":[\"artifact\",\"direct\"]"));
-        assert!(metadata.contains("\"offline_graph_schema_version\":3"));
+        assert!(metadata.contains("\"offline_graph_schema_version\":4"));
         assert!(metadata.contains("\"lastmix_artist_persistence\":true"));
         assert!(
             metadata.contains("\"graph_commands\":[\"status\",\"sync\",\"compact\",\"delete\"]")

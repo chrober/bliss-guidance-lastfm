@@ -2,7 +2,7 @@
 
 use rusqlite::{Connection, OptionalExtension};
 
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 pub const BUSY_TIMEOUT_MILLIS: i64 = 5_000;
 
 pub fn initialize(
@@ -117,6 +117,7 @@ pub fn initialize(
                 observed_at_ms INTEGER NOT NULL,
                 requested_limit INTEGER NOT NULL,
                 payload_hash TEXT NOT NULL,
+                result_status TEXT CHECK (result_status IN ('positive', 'empty')),
                 retained_payload_bytes INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS lastmix_artist_edges (
@@ -161,6 +162,16 @@ pub fn initialize(
             "unsupported Last.fm graph schema version {actual}; expected {SCHEMA_VERSION}"
         ));
     }
+    if actual < 4 {
+        // Historical zero-edge observations may have been filtered by the
+        // local-library scope, so their original result status is unknown.
+        add_column_if_missing(
+            connection,
+            "lastmix_artist_observations",
+            "result_status",
+            "TEXT",
+        )?;
+    }
     if actual == 1 {
         add_column_if_missing(
             connection,
@@ -187,6 +198,14 @@ pub fn initialize(
             .map_err(|error| format!("cannot record Last.fm graph schema migration: {error}"))?;
     }
     if actual == 2 {
+        connection
+            .execute(
+                "UPDATE metadata SET schema_version = ?1 WHERE metadata_id = 1",
+                [SCHEMA_VERSION],
+            )
+            .map_err(|error| format!("cannot record Last.fm graph schema migration: {error}"))?;
+    }
+    if actual == 3 {
         connection
             .execute(
                 "UPDATE metadata SET schema_version = ?1 WHERE metadata_id = 1",

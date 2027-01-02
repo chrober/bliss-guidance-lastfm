@@ -1057,7 +1057,12 @@ pub fn lastmix_pending_writes(
                 });
             }
         }
-        if results.is_empty() {
+        let valid_empty = observation.get("valid_empty").and_then(Value::as_bool) == Some(true)
+            && observation
+                .get("similar")
+                .and_then(Value::as_array)
+                .is_some_and(|items| items.is_empty());
+        if results.is_empty() && !valid_empty {
             continue;
         }
         let count = results.len() as u32;
@@ -2454,6 +2459,31 @@ mod log_tests {
             lastmix_pending_writes(&[serde_json::json!({"artist":"Source", "similar":[]})], 25)
                 .unwrap(),
             serde_json::json!([])
+        );
+        assert_eq!(
+            lastmix_pending_writes(
+                &[serde_json::json!({"artist":"Source", "similar":[], "valid_empty":true})],
+                25
+            )
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+            1,
+            "a validated negative result must be retained for its retry interval"
+        );
+        drop(graph);
+        let empty = serde_json::json!({"artist":"Source", "artist_mbid":"source-mbid", "similar":[],
+            "valid_empty":true, "observed_at_ms": (unix_seconds() as i64 + 10) * 1000});
+        persist_pending_writes(&options, lastmix_pending_writes(&[empty], 25).unwrap()).unwrap();
+        let graph = GraphStore::open(&path).unwrap();
+        let cached_empty = graph.lastmix_observation(id).unwrap().unwrap();
+        assert_eq!(cached_empty.result_status, Some(ObservationStatus::Empty));
+        assert!(cached_empty.edges.is_empty());
+        assert_eq!(
+            graph.artist_observation(id).unwrap().unwrap().payload_hash,
+            updated.payload_hash,
+            "a LastMix negative result cannot replace the independent direct API result"
         );
         drop(graph);
         let _ = std::fs::remove_file(path);

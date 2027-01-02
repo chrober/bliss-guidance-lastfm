@@ -88,6 +88,14 @@ pub struct LastMixObservationWrite {
     pub projection: ArtistObservationWrite,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct LastMixObservationRecord {
+    pub observed_at_ms: i64,
+    pub requested_limit: u32,
+    pub result_status: Option<ObservationStatus>,
+    pub edges: Vec<LastMixEdgeWrite>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ArtistEdgeRecord {
     pub target_artist_id: i64,
@@ -171,6 +179,31 @@ struct RetainedArtistResult {
 }
 
 impl GraphStore {
+    /// Open an existing, current-schema graph without migrations or writes.
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, String> {
+        let connection =
+            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(|error| format!("cannot open Last.fm graph read-only: {error}"))?;
+        connection
+            .busy_timeout(std::time::Duration::from_millis(100))
+            .map_err(|error| format!("cannot set Last.fm graph read timeout: {error}"))?;
+        let store = Self { connection };
+        let version = store.schema_version()?;
+        if !(3..=schema::SCHEMA_VERSION).contains(&version) {
+            return Err(format!(
+                "unsupported Last.fm graph schema version {version}; expected {}",
+                schema::SCHEMA_VERSION
+            ));
+        }
+        Ok(store)
+    }
+
+    pub fn begin_read_snapshot(&self) -> Result<(), String> {
+        self.connection
+            .execute_batch("BEGIN DEFERRED")
+            .map_err(|error| format!("cannot begin Last.fm graph read snapshot: {error}"))
+    }
+
     pub fn database_path(&self) -> Option<&str> {
         self.connection.path()
     }
@@ -242,19 +275,19 @@ impl GraphStore {
         let current_snapshot = "(SELECT snapshot_id FROM library_snapshots ORDER BY created_at DESC, snapshot_id DESC LIMIT 1)";
         Ok(GraphStatistics {
             artists: self.count("artists")?,
-            artist_observations: self.count("artist_queries")?,
-            artist_edges: self.count("artist_similarity_edges")?,
+            artist_observations: self.scalar_count("SELECT COUNT(*) FROM (SELECT source_artist_id FROM artist_queries UNION SELECT source_artist_id FROM lastmix_artist_observations)")?,
+            artist_edges: self.scalar_count("SELECT COUNT(*) FROM (SELECT q.source_artist_id, e.target_artist_id FROM artist_queries q JOIN artist_similarity_edges e ON e.query_id=q.query_id UNION SELECT source_artist_id, target_artist_id FROM lastmix_artist_edges)")?,
             library_artists: self.scalar_count(&format!(
                 "SELECT COUNT(*) FROM library_artist_membership WHERE snapshot_id = {current_snapshot}"
             ))?,
             covered_library_artists: self.scalar_count(&format!(
-                "SELECT COUNT(*) FROM artist_queries WHERE source_artist_id IN (SELECT artist_id FROM library_artist_membership WHERE snapshot_id = {current_snapshot})"
+                "SELECT COUNT(*) FROM (SELECT source_artist_id FROM artist_queries UNION SELECT source_artist_id FROM lastmix_artist_observations) WHERE source_artist_id IN (SELECT artist_id FROM library_artist_membership WHERE snapshot_id = {current_snapshot})"
             ))?,
             external_artists: self.scalar_count(&format!(
                 "SELECT COUNT(*) FROM artists WHERE artist_id NOT IN (SELECT artist_id FROM library_artist_membership WHERE snapshot_id = {current_snapshot})"
             ))?,
             reciprocal_artist_pairs: self.scalar_count(
-                "SELECT COUNT(*) FROM artist_similarity_edges first_edge JOIN artist_queries first_query ON first_query.query_id = first_edge.query_id JOIN artist_queries reverse_query ON reverse_query.source_artist_id = first_edge.target_artist_id JOIN artist_similarity_edges reverse_edge ON reverse_edge.query_id = reverse_query.query_id AND reverse_edge.target_artist_id = first_query.source_artist_id WHERE first_query.source_artist_id < reverse_query.source_artist_id",
+                "WITH edges AS (SELECT q.source_artist_id, e.target_artist_id FROM artist_queries q JOIN artist_similarity_edges e ON e.query_id=q.query_id UNION SELECT source_artist_id, target_artist_id FROM lastmix_artist_edges) SELECT COUNT(*) FROM edges a JOIN edges b ON a.source_artist_id=b.target_artist_id AND a.target_artist_id=b.source_artist_id WHERE a.source_artist_id < a.target_artist_id",
             )?,
         })
     }
@@ -744,7 +777,11 @@ impl GraphStore {
                         .iter()
                         .filter(|(_, candidate_mbid)| candidate_mbid.is_none())
                         .collect::<Vec<_>>();
-                    (name_only.len() == 1).then_some(name_only[0].0)
+                    if name_only.len() == 1 {
+                        Some(name_only[0].0)
+                    } else {
+                        None
+                    }
                 } else {
                     (candidates.len() == 1).then_some(candidates[0].0)
                 }
@@ -786,7 +823,7 @@ impl GraphStore {
         if old.is_some_and(|value| value > observation.observed_at_ms) {
             return Ok(None);
         }
-        tx.execute("INSERT INTO lastmix_artist_observations(source_artist_id, acquisition_source, source_name, source_mbid, observed_at_ms, requested_limit, payload_hash) VALUES (?1,'lastmix',?2,?3,?4,?5,?6) ON CONFLICT(source_artist_id) DO UPDATE SET source_name=excluded.source_name, source_mbid=excluded.source_mbid, observed_at_ms=excluded.observed_at_ms, requested_limit=excluded.requested_limit, payload_hash=excluded.payload_hash", params![source_id,observation.source.name,observation.source.mbid,observation.observed_at_ms,observation.requested_limit,observation.payload_hash])
+        tx.execute("INSERT INTO lastmix_artist_observations(source_artist_id, acquisition_source, source_name, source_mbid, observed_at_ms, requested_limit, payload_hash, result_status) VALUES (?1,'lastmix',?2,?3,?4,?5,?6,?7) ON CONFLICT(source_artist_id) DO UPDATE SET source_name=excluded.source_name, source_mbid=excluded.source_mbid, observed_at_ms=excluded.observed_at_ms, requested_limit=excluded.requested_limit, payload_hash=excluded.payload_hash, result_status=excluded.result_status", params![source_id,observation.source.name,observation.source.mbid,observation.observed_at_ms,observation.requested_limit,observation.payload_hash,observation.projection.result_status.as_str()])
             .map_err(|error| format!("cannot write LastMix observation: {error}"))?;
         tx.execute(
             "DELETE FROM lastmix_artist_edges WHERE source_artist_id=?1",
@@ -977,6 +1014,53 @@ impl GraphStore {
             requested_limit,
             actual_result_count,
             result_status: ObservationStatus::parse(&result_status)?,
+            edges,
+        }))
+    }
+
+    /// Read the LastMix observation separately from any wider direct API result.
+    pub fn lastmix_observation(
+        &self,
+        source_id: i64,
+    ) -> Result<Option<LastMixObservationRecord>, String> {
+        let query = if self.schema_version()? >= 4 {
+            "SELECT observed_at_ms, requested_limit, result_status FROM lastmix_artist_observations WHERE source_artist_id=?1"
+        } else {
+            "SELECT observed_at_ms, requested_limit, NULL FROM lastmix_artist_observations WHERE source_artist_id=?1"
+        };
+        let row: Option<(i64, u32, Option<String>)> = self
+            .connection
+            .query_row(query, [source_id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .optional()
+            .map_err(|error| format!("cannot read LastMix observation: {error}"))?;
+        let Some((observed_at_ms, requested_limit, status)) = row else {
+            return Ok(None);
+        };
+        let mut statement = self.connection.prepare(
+            "SELECT target_artist_id, rank, match_score, observed_name, observed_mbid FROM lastmix_artist_edges WHERE source_artist_id=?1 ORDER BY rank"
+        ).map_err(|error| format!("cannot prepare LastMix edges: {error}"))?;
+        let edges = statement
+            .query_map([source_id], |row| {
+                Ok(LastMixEdgeWrite {
+                    target_artist_id: row.get(0)?,
+                    rank: row.get(1)?,
+                    match_score: row.get(2)?,
+                    observed_name: row.get(3)?,
+                    observed_mbid: row.get(4)?,
+                })
+            })
+            .map_err(|error| format!("cannot read LastMix edges: {error}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("cannot decode LastMix edges: {error}"))?;
+        Ok(Some(LastMixObservationRecord {
+            observed_at_ms,
+            requested_limit,
+            result_status: status
+                .as_deref()
+                .map(ObservationStatus::parse)
+                .transpose()?,
             edges,
         }))
     }
